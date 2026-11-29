@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "workflow-hygiene",
   "displayName": "Workflow Hygiene",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Token-efficiency and 1x quota-protection rules (R1-R8), fast SessionStart workspace snapshot, cross-platform post-compaction git ledger, Herdr clean-boundary auto-compact hook, and multi-surface transcript auditor.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
@@ -17,14 +17,5 @@
   "homepage": "https://github.com/rager306/agy-workflow-hygiene",
   "repository": "https://github.com/rager306/agy-workflow-hygiene",
   "license": "MIT",
-  "keywords": [
-    "workflow",
-    "hygiene",
-    "tokens",
-    "quota",
-    "compaction",
-    "herdr",
-    "audit",
-    "productivity"
-  ]
+  "keywords": ["workflow", "hygiene", "tokens", "quota", "compaction", "herdr", "audit", "productivity"]
 }

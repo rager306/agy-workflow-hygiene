@@ -28,14 +28,19 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`).
    - `--brain-dir PATH`: override transcript root explicitly.
    - `--conversation ID`: audit a single conversation ID (also reports Q1–Q4 `avg cache_read/turn` quartiles and checkpoint count).
+   - `--no-skill-check`: skip scanning user vs. plugin skill directories for duplicate skills.
 
 2. Compare the measured metrics against the targets from `rules/AGENTS.md` (R1–R8):
-   - Single-tool exploratory turns: target `< 15%`.
+   - Root vs. Subagent spend & model mix: check that mechanical `research` scouting uses `flash` instead of running 100% of subagents on flagship models.
+   - Turn-1 root baseline & duplicate skills: watch for bloated startup prompt baselines and `Duplicate skills == 0` between `~/.agents/skills/` and installed plugins.
+   - Non-checkpoint cache drops (`>25K` uncached_in with `<70%` cache retention): separate `<120s` mid-work invalidations from `>=120s` idle TTL decay.
+   - Single-tool exploratory turns: target `< 15%` (including standalone `update_steps` and wrapper-prefixed shell commands).
    - Zero-tool wait/status turns & standalone `schedule` / `manage_task(status)` / MCP `index_repository(status)` polls: target minimal (`manage_task(status) == 0` within timeout).
-   - Context growth (`avg cache_read/turn`): avoid premature `/compact` below `~250K`; inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
-   - Oversized command outputs (`>10 KiB`): check for uncompacted `codex exec`, bare `gh run watch`, raw indexer progress bars, unfiltered JSON harness reports, or noisy `cargo deny`.
+   - Context growth (`avg cache_read/turn`): avoid premature `/compact` below `~250K`; inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`, soft boundary signal at `360K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
+   - Oversized command outputs (`>10 KiB`): check for uncompacted `codex exec`, bare `gh run watch`, unbounded `rg`/`grep`, verbose test runners, raw indexer progress bars, unfiltered JSON harness reports, or noisy `cargo deny`.
    - Premature full-gate failures: check `just gate` failure rate vs fast scoped inner checks.
    - `edit_file` target mismatches: target `< 2%` (watch for stale post-format edits).
+   - Repeated `read_file` (tracked by full path) and small slices (`<=150L`): read whole files or 300–600 line spans instead of repeated narrow windows.
    - `codebase-memory-mcp` adoption vs shell `grep`/`rg` (including in review/research subagents).
    - 4× custom-agent quota exposure & multimodal cache hygiene (R8): target `define_subagent == 0`, `custom invoke_subagent == 0` (only built-in `self`, `research`, `image-generator` stay at 1× quota), `high_ctx(>150K)_images == 0`, and high Prompt Cache Hit Rate (`>= 90%`).
 

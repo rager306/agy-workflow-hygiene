@@ -30,7 +30,7 @@ test("buildWorkspaceSnapshot emits <=1.5KiB snapshot with tree and entrypoints, 
       JSON.stringify({ name: "demo", scripts: { test: "node --test", lint: "eslint ." } }),
       "utf8",
     );
-    fs.writeFileSync(path.join(tmp, "Cargo.toml"), "[workspace]\nmembers = [\"crates/a\"]\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "Cargo.toml"), '[workspace]\nmembers = ["crates/a"]\n', "utf8");
     fs.writeFileSync(path.join(tmp, "Justfile"), "gate:\n  echo ok\ncheck crate:\n  echo ok\n", "utf8");
 
     const snap = buildWorkspaceSnapshot(tmp);

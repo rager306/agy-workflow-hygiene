@@ -52,11 +52,9 @@ test("isPromptReadyAndEmpty detects overlays, drafts, and empty prompts", () => 
   ].join("\n");
   assert.equal(isPromptReadyAndEmpty(emptyScreen)[0], true);
 
-  const draftScreen = [
-    "──────────────────────────────",
-    "> half typed prompt",
-    "──────────────────────────────",
-  ].join("\n");
+  const draftScreen = ["──────────────────────────────", "> half typed prompt", "──────────────────────────────"].join(
+    "\n",
+  );
   assert.equal(isPromptReadyAndEmpty(draftScreen)[0], false);
 
   const overlayScreen = [
@@ -94,10 +92,10 @@ test("PreInvocation injects Post-Compaction Ledger once per checkpoint (non-Herd
     const tpath = path.join(tmp, "transcript.jsonl");
     fs.writeFileSync(
       tpath,
-      [
+      `${[
         JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "/compact" }),
         JSON.stringify({ type: "CHECKPOINT", step_index: 2 }),
-      ].join("\n") + "\n",
+      ].join("\n")}\n`,
       "utf8",
     );
 
@@ -128,10 +126,10 @@ test("Stop is a no-op outside Herdr and dispatches once inside Herdr on threshol
     const tpath = path.join(tmp, "transcript.jsonl");
     fs.writeFileSync(
       tpath,
-      [
+      `${[
         JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "work" }),
         JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 10000, cache_read_tokens: 360000 }),
-      ].join("\n") + "\n",
+      ].join("\n")}\n`,
       "utf8",
     );
 
@@ -147,10 +145,14 @@ test("Stop is a no-op outside Herdr and dispatches once inside Herdr on threshol
     };
 
     // Outside Herdr (Windows IDE / plain CLI): no dispatch
-    let spawned = [];
-    handleStop(basePayload, { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") }, {
-      spawnDispatch: (args) => spawned.push(args),
-    });
+    const spawned = [];
+    handleStop(
+      basePayload,
+      { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") },
+      {
+        spawnDispatch: (args) => spawned.push(args),
+      },
+    );
     assert.equal(spawned.length, 0);
 
     // Inside Herdr: threshold dispatch fires once, then cooldown suppresses duplicate
@@ -173,6 +175,402 @@ test("Stop is a no-op outside Herdr and dispatches once inside Herdr on threshol
     handleStop(basePayload, herdrEnv, { nowSec: 1020, spawnDispatch: (args) => spawned.push(args) });
     assert.equal(spawned.length, 2);
     assert.ok(spawned[1].includes("/compact Start Wave 3"));
+
+    // Verify handleStop persisted transcript_cursor and read-only re-read matches without mutating state
+    const stateFile = path.join(herdrEnv.AGY_WORKFLOW_HYGIENE_DATA_DIR, "state", "conv-2.json");
+    const savedBefore = fs.readFileSync(stateFile, "utf8");
+    const savedState = JSON.parse(savedBefore);
+    assert.ok(savedState.transcript_cursor && savedState.transcript_cursor.last_scanned_offset > 0);
+    const dispatchMetrics = readTranscriptMetrics(tpath, savedState.transcript_cursor);
+    assert.equal(dispatchMetrics.last_checkpoint_step, -1);
+    assert.equal(dispatchMetrics.last_user_step, 1);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), savedBefore);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("readTranscriptMetrics preserves last_checkpoint_step beyond 512 KiB and handles incremental appends", () => {
+  const tmp = makeTempDir("wh-cursor-");
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const pad = "x".repeat(4096);
+    const lines = [
+      JSON.stringify({ type: "USER_INPUT", step_index: 10, content: "/compact" }),
+      JSON.stringify({ type: "CHECKPOINT", step_index: 11 }),
+    ];
+    // Append >600 KiB of post-checkpoint events so CHECKPOINT scrolls past 512 KiB
+    for (let i = 12; i < 170; i += 1) {
+      lines.push(JSON.stringify({ type: "GENERIC", step_index: i, content: pad }));
+    }
+    lines.push(JSON.stringify({ type: "USER_INPUT", step_index: 170, content: "next step" }));
+    lines.push(
+      JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 171, input_tokens: 5000, cache_read_tokens: 200000 }),
+    );
+    fs.writeFileSync(tpath, `${lines.join("\n")}\n`, "utf8");
+
+    const full = readTranscriptMetrics(tpath);
+    assert.equal(full.last_checkpoint_step, 11);
+    assert.equal(full.last_user_step, 170);
+    assert.equal(full.active_tokens, 205_000);
+    assert.equal(full.planner_turns_since_checkpoint, 1);
+    assert.ok(full.next_cursor_state && full.next_cursor_state.last_scanned_offset > 600_000);
+
+    // Append another turn and verify incremental scan matches full scan
+    const extra = `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 172, input_tokens: 3000, cache_read_tokens: 210000 })}\n`;
+    fs.appendFileSync(tpath, extra, "utf8");
+
+    const inc = readTranscriptMetrics(tpath, full.next_cursor_state);
+    assert.equal(inc.last_checkpoint_step, 11);
+    assert.equal(inc.last_user_step, 170);
+    assert.equal(inc.active_tokens, 213_000);
+    assert.equal(inc.planner_turns_since_checkpoint, 2);
+
+    // Unchanged-file re-read with cached cursor preserves all metrics
+    const unchanged = readTranscriptMetrics(tpath, inc.next_cursor_state);
+    assert.equal(unchanged.last_checkpoint_step, 11);
+    assert.equal(unchanged.last_user_step, 170);
+    assert.equal(unchanged.active_tokens, 213_000);
+    assert.equal(unchanged.planner_turns_since_checkpoint, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("readTranscriptMetrics defers partial trailing lines/UTF-8 and resets on truncation", () => {
+  const tmp = makeTempDir("wh-partial-");
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const first = `${JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "start" })}\n`;
+    const fullLine = Buffer.from(
+      `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 1000, cache_read_tokens: 50000, note: "привет🚀" })}\n`,
+      "utf8",
+    );
+    // Cut right inside a multi-byte UTF-8 sequence before the trailing newline
+    const splitAt = fullLine.indexOf(Buffer.from("привет", "utf8")) + 3;
+    fs.writeFileSync(tpath, Buffer.concat([Buffer.from(first, "utf8"), fullLine.subarray(0, splitAt)]));
+
+    const m1 = readTranscriptMetrics(tpath);
+    assert.equal(m1.last_user_step, 1);
+    assert.equal(m1.active_tokens, 0);
+    assert.equal(m1.next_cursor_state.last_scanned_offset, Buffer.byteLength(first, "utf8"));
+
+    // Flush the remaining bytes including the newline
+    fs.appendFileSync(tpath, fullLine.subarray(splitAt));
+    const m2 = readTranscriptMetrics(tpath, m1.next_cursor_state);
+    assert.equal(m2.active_tokens, 51_000);
+    assert.equal(m2.planner_turns_since_checkpoint, 1);
+
+    // Truncate file to a smaller fresh transcript -> cursor must reset cleanly
+    fs.writeFileSync(tpath, `${JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "fresh" })}\n`, "utf8");
+    const m3 = readTranscriptMetrics(tpath, m2.next_cursor_state);
+    assert.equal(m3.last_checkpoint_step, -1);
+    assert.equal(m3.last_user_step, 1);
+    assert.equal(m3.last_user_text, "fresh");
+    assert.equal(m3.active_tokens, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation recovers mid_turn_auto and /compact <continue> checkpoints without stale first-run spam", () => {
+  const tmp = makeTempDir("wh-midturn-");
+  try {
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+
+    // 1. Pre-existing session already past an old checkpoint: first observation seeds silently
+    const stalePath = path.join(tmp, "stale.jsonl");
+    fs.writeFileSync(
+      stalePath,
+      `${[
+        JSON.stringify({ type: "CHECKPOINT", step_index: 5 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 6, input_tokens: 1000, cache_read_tokens: 40000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const staleRes = handlePreInvocation(
+      { invocationNum: 0, conversationId: "conv-stale", transcriptPath: stalePath, lastUserInput: "hi", cwd: tmp },
+      env,
+    );
+    assert.deepEqual(staleRes, {});
+
+    // 2. Active initialized session hits mid_turn_auto compaction + continuation response at invocationNum > 0
+    const midPath = path.join(tmp, "mid.jsonl");
+    fs.writeFileSync(
+      midPath,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "build feature" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 1000, cache_read_tokens: 100000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      handlePreInvocation(
+        {
+          invocationNum: 0,
+          conversationId: "conv-mid",
+          transcriptPath: midPath,
+          lastUserInput: "build feature",
+          cwd: tmp,
+        },
+        env,
+      ),
+      {},
+    );
+
+    fs.appendFileSync(
+      midPath,
+      `${[
+        JSON.stringify({ type: "CHECKPOINT", step_index: 3 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 4, input_tokens: 20000, cache_read_tokens: 0 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const recovered = handlePreInvocation(
+      {
+        invocationNum: 3,
+        conversationId: "conv-mid",
+        transcriptPath: midPath,
+        lastUserInput: "build feature",
+        cwd: tmp,
+      },
+      env,
+    );
+    assert.equal(recovered.injectSteps?.length, 1);
+    assert.match(recovered.injectSteps[0].systemMessage.systemMessage, /Post-Compaction State Ledger/);
+
+    // Subsequent tool invocation in the same checkpoint cycle must not re-inject
+    assert.deepEqual(
+      handlePreInvocation(
+        {
+          invocationNum: 4,
+          conversationId: "conv-mid",
+          transcriptPath: midPath,
+          lastUserInput: "build feature",
+          cwd: tmp,
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 3. /compact <continue> where lastUserInput is /compact ... and CHECKPOINT landed after it
+    // Initialize session first (as in a real session), then append /compact + CHECKPOINT + >360K response
+    // with HERDR_ENV=1 to prove warnings are suppressed while Ledger still injects
+    const contPath = path.join(tmp, "cont.jsonl");
+    fs.writeFileSync(
+      contPath,
+      `${JSON.stringify({ type: "USER_INPUT", step_index: 9, content: "initial work" })}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      handlePreInvocation(
+        {
+          invocationNum: 0,
+          conversationId: "conv-cont",
+          transcriptPath: contPath,
+          lastUserInput: "initial work",
+          cwd: tmp,
+        },
+        { ...env, HERDR_ENV: "1" },
+      ),
+      {},
+    );
+    fs.appendFileSync(
+      contPath,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 10, content: "/compact continue next wave" }),
+        JSON.stringify({ type: "CHECKPOINT", step_index: 11 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 12, input_tokens: 15000, cache_read_tokens: 360000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const contRes = handlePreInvocation(
+      {
+        invocationNum: 1,
+        conversationId: "conv-cont",
+        transcriptPath: contPath,
+        lastUserInput: "/compact continue next wave",
+        cwd: tmp,
+      },
+      { ...env, HERDR_ENV: "1" },
+    );
+    assert.equal(contRes.injectSteps?.length, 1);
+    assert.match(contRes.injectSteps[0].systemMessage.systemMessage, /Post-Compaction State Ledger/);
+
+    // 4. handleStop observing a pre-existing session before first handlePreInvocation must not cause stale Ledger
+    const stopFirstPath = path.join(tmp, "stop-first.jsonl");
+    fs.writeFileSync(
+      stopFirstPath,
+      `${[
+        JSON.stringify({ type: "CHECKPOINT", step_index: 20 }),
+        JSON.stringify({ type: "USER_INPUT", step_index: 21, content: "old work" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 22, input_tokens: 1000, cache_read_tokens: 50000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    handleStop(
+      {
+        fullyIdle: true,
+        terminationReason: "NO_TOOL_CALL",
+        conversationId: "conv-stop-first",
+        transcriptPath: stopFirstPath,
+        lastUserInput: "old work",
+      },
+      { ...env, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+      { spawnDispatch: () => {} },
+    );
+    assert.deepEqual(
+      handlePreInvocation(
+        {
+          invocationNum: 0,
+          conversationId: "conv-stop-first",
+          transcriptPath: stopFirstPath,
+          lastUserInput: "next turn",
+          cwd: tmp,
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 5. Missing/unreadable transcript must not overwrite previously persisted cursor offset
+    const stateFile = path.join(dataDir, "state", "conv-mid.json");
+    const offsetBefore = JSON.parse(fs.readFileSync(stateFile, "utf8")).transcript_cursor.last_scanned_offset;
+    assert.ok(offsetBefore > 0);
+    handlePreInvocation(
+      {
+        invocationNum: 5,
+        conversationId: "conv-mid",
+        transcriptPath: path.join(tmp, "temporarily-missing.jsonl"),
+        lastUserInput: "build feature",
+        cwd: tmp,
+      },
+      env,
+    );
+    const offsetAfter = JSON.parse(fs.readFileSync(stateFile, "utf8")).transcript_cursor.last_scanned_offset;
+    assert.equal(offsetAfter, offsetBefore);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation escalates 85% Herdr Context Guard to 100% Soft Boundary cleanly", () => {
+  const tmp = makeTempDir("wh-guard-");
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    fs.writeFileSync(
+      tpath,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "work" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 10000, cache_read_tokens: 300000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    // Non-Herdr at 85% (310K / 360K): silent
+    const cliEnv = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "cli") };
+    assert.deepEqual(
+      handlePreInvocation(
+        { invocationNum: 0, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+        cliEnv,
+      ),
+      {},
+    );
+
+    // Herdr at 85%: emits 0-token Context Guard once, then silent on repeat
+    const herdrEnv = { HERDR_ENV: "1", AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "herdr") };
+    const guard = handlePreInvocation(
+      { invocationNum: 0, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+      herdrEnv,
+    );
+    assert.equal(guard.injectSteps?.length, 1);
+    assert.equal(guard.injectSteps[0].systemMessage.systemMessage, "");
+    assert.match(guard.injectSteps[0].systemMessage.metadata.user_markdown, /Context Guard:/);
+    assert.deepEqual(
+      handlePreInvocation(
+        { invocationNum: 1, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+        herdrEnv,
+      ),
+      {},
+    );
+
+    // Crossing 100% (365K) in same checkpoint cycle emits Soft Boundary once without duplicating Context Guard
+    fs.appendFileSync(
+      tpath,
+      `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 3, input_tokens: 15000, cache_read_tokens: 350000 })}\n`,
+      "utf8",
+    );
+    const soft = handlePreInvocation(
+      { invocationNum: 2, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+      herdrEnv,
+    );
+    assert.equal(soft.injectSteps?.length, 1);
+    assert.match(soft.injectSteps[0].systemMessage.systemMessage, /Context Boundary/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation emits once-per-checkpoint soft boundary signal at threshold without duplicating Context Guard", () => {
+  const tmp = makeTempDir("wh-soft-");
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    fs.writeFileSync(
+      tpath,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "work" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 15000, cache_read_tokens: 350000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    // Herdr surface: soft boundary signal mentions auto-/compact, no duplicate 85% Context Guard
+    const herdrEnv = { HERDR_ENV: "1", AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "herdr-data") };
+    const firstHerdr = handlePreInvocation(
+      { invocationNum: 2, conversationId: "conv-h", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+      herdrEnv,
+    );
+    assert.equal(firstHerdr.injectSteps?.length, 1);
+    assert.match(firstHerdr.injectSteps[0].systemMessage.systemMessage, /Context Boundary/i);
+    assert.match(firstHerdr.injectSteps[0].systemMessage.systemMessage, /auto-`\/compact`|Stop/i);
+
+    // Must not fire again on the next invocation in the same checkpoint cycle
+    assert.deepEqual(
+      handlePreInvocation(
+        { invocationNum: 3, conversationId: "conv-h", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+        herdrEnv,
+      ),
+      {},
+    );
+
+    // Non-Herdr surface (IDE/plain CLI): suggests /compact or handoff
+    const nonHerdrEnv = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "cli-data") };
+    const firstCli = handlePreInvocation(
+      { invocationNum: 2, conversationId: "conv-c", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+      nonHerdrEnv,
+    );
+    assert.equal(firstCli.injectSteps?.length, 1);
+    assert.match(firstCli.injectSteps[0].systemMessage.systemMessage, /\/compact/);
+    assert.match(firstCli.injectSteps[0].systemMessage.systemMessage, /handoff/i);
+
+    // After a new CHECKPOINT + another 360K crossing, soft boundary fires again for the new cycle
+    fs.appendFileSync(
+      tpath,
+      `${[
+        JSON.stringify({ type: "CHECKPOINT", step_index: 3 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 4, input_tokens: 10000, cache_read_tokens: 355000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const secondCycle = handlePreInvocation(
+      { invocationNum: 5, conversationId: "conv-h", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
+      herdrEnv,
+    );
+    assert.equal(secondCycle.injectSteps?.length, 2); // Ledger + new cycle's soft boundary
+    assert.match(secondCycle.injectSteps[0].systemMessage.systemMessage, /Post-Compaction State Ledger/);
+    assert.match(secondCycle.injectSteps[1].systemMessage.systemMessage, /Context Boundary/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
