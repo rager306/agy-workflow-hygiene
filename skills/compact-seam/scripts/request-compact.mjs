@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveConversationId, resolveDataDirs } from "../../../scripts/host-compat.mjs";
+import { resolveConversationId, resolveDataDirs, writeFileAtomic } from "../../../scripts/host-compat.mjs";
 
 export function runRequestCompact(argv, env = process.env) {
   let continueMsg = "";
@@ -29,7 +29,10 @@ export function runRequestCompact(argv, env = process.env) {
 
   const convId = resolveConversationId(env);
   if (!convId) {
-    return { code: 1, stderr: "error: ANTIGRAVITY_CONVERSATION_ID is not set\n" };
+    return {
+      code: 1,
+      stderr: "error: conversation ID not found (set ANTIGRAVITY_CONVERSATION_ID or ANTIGRAVITY_SOURCE_METADATA)\n",
+    };
   }
 
   const { requestDir } = resolveDataDirs(env);
@@ -61,10 +64,7 @@ export function runRequestCompact(argv, env = process.env) {
     requested_at: Date.now() / 1000,
   };
 
-  fs.mkdirSync(requestDir, { recursive: true });
-  const tmpPath = `${reqPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, reqPath);
+  writeFileAtomic(reqPath, `${JSON.stringify(payload, null, 2)}\n`);
   return {
     code: 0,
     stdout: `${JSON.stringify({ status: "scheduled", ...payload })}\n`,

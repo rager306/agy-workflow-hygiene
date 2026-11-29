@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  consumeExplicitRequest,
+  DISPATCH_COOLDOWN_SECONDS,
   handlePreInvocation,
   handleStop,
   isCompactInput,
@@ -571,6 +573,140 @@ test("PreInvocation emits once-per-checkpoint soft boundary signal at threshold 
     assert.equal(secondCycle.injectSteps?.length, 2); // Ledger + new cycle's soft boundary
     assert.match(secondCycle.injectSteps[0].systemMessage.systemMessage, /Post-Compaction State Ledger/);
     assert.match(secondCycle.injectSteps[1].systemMessage.systemMessage, /Context Boundary/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("/compact <continue> re-enables warnings and Stop auto-compact on continuation turns, and Stop retries after cooldown", () => {
+  const tmp = makeTempDir("wh-cont-retry-");
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const herdrEnv = {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p2",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-cr",
+      AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir,
+    };
+
+    // Seed initial turn + /compact continue + checkpoint + 1st continuation response (BOM-prefixed!)
+    fs.writeFileSync(
+      tpath,
+      `\uFEFF${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "start" }),
+        JSON.stringify({ type: "USER_INPUT", step_index: 2, content: "/compact continue wave" }),
+        JSON.stringify({ type: "CHECKPOINT", step_index: 3 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 4, input_tokens: 15000, cache_read_tokens: 350000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    // 1st turn after /compact continue: warnings stay suppressed (planner_turns_since_checkpoint === 1)
+    const first = handlePreInvocation(
+      {
+        invocationNum: 1,
+        conversationId: "conv-cr",
+        transcriptPath: tpath,
+        lastUserInput: "/compact continue wave",
+        cwd: tmp,
+      },
+      herdrEnv,
+    );
+    assert.equal(first.injectSteps?.length || 0, 0);
+
+    // 2nd continuation turn (>360K): Soft Boundary warning MUST now re-enable
+    fs.appendFileSync(
+      tpath,
+      `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 5, input_tokens: 20000, cache_read_tokens: 360000 })}\n`,
+      "utf8",
+    );
+    const second = handlePreInvocation(
+      {
+        invocationNum: 2,
+        conversationId: "conv-cr",
+        transcriptPath: tpath,
+        lastUserInput: "/compact continue wave",
+        cwd: tmp,
+      },
+      herdrEnv,
+    );
+    assert.equal(second.injectSteps?.length, 1);
+    assert.match(second.injectSteps[0].systemMessage.systemMessage, /Context Boundary/i);
+
+    // Stop auto-compact MUST also fire on /compact <continue> continuation
+    const spawned = [];
+    const stopPayload = {
+      fullyIdle: true,
+      terminationReason: "NO_TOOL_CALL",
+      conversationId: "conv-cr",
+      transcriptPath: tpath,
+      lastUserInput: "/compact continue wave",
+    };
+    handleStop(stopPayload, herdrEnv, { nowSec: 2000, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+
+    // Within cooldown: deduped
+    handleStop(stopPayload, herdrEnv, { nowSec: 2030, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+
+    // After DISPATCH_COOLDOWN_SECONDS elapses on the SAME user_step: retry is allowed
+    handleStop(stopPayload, herdrEnv, {
+      nowSec: 2000 + DISPATCH_COOLDOWN_SECONDS + 5,
+      spawnDispatch: (a) => spawned.push(a),
+    });
+    assert.equal(spawned.length, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("consumeExplicitRequest and request-compact handle expiry, pane mismatch, BOM, --cancel, and missing env", () => {
+  const tmp = makeTempDir("wh-req-");
+  try {
+    const dataDir = path.join(tmp, "data");
+    const reqDir = path.join(dataDir, "requests");
+    const stateDir = path.join(dataDir, "state");
+    fs.mkdirSync(reqDir, { recursive: true });
+
+    // Missing conversation ID mentions both env vars
+    const noConv = runRequestCompact([], {});
+    assert.equal(noConv.code, 1);
+    assert.match(noConv.stderr, /ANTIGRAVITY_CONVERSATION_ID/);
+    assert.match(noConv.stderr, /ANTIGRAVITY_SOURCE_METADATA/);
+
+    // Missing Herdr env fails cleanly
+    const noHerdr = runRequestCompact([], { ANTIGRAVITY_CONVERSATION_ID: "c1" });
+    assert.equal(noHerdr.code, 1);
+
+    // Schedule via ANTIGRAVITY_SOURCE_METADATA fallback and cancel
+    const metaEnv = {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p9",
+      ANTIGRAVITY_SOURCE_METADATA: JSON.stringify({ conversationId: "c-meta" }),
+      AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir,
+    };
+    assert.equal(runRequestCompact(["--continue", "next"], metaEnv).code, 0);
+    const cancelRes = runRequestCompact(["--cancel"], metaEnv);
+    assert.equal(cancelRes.code, 0);
+    assert.match(cancelRes.stdout, /"status":"cancelled"/);
+    assert.match(runRequestCompact(["--cancel"], metaEnv).stdout, /"status":"none"/);
+
+    // Pane mismatch and expired request are ignored & cleaned up
+    fs.writeFileSync(
+      path.join(reqDir, "c-pane.json"),
+      `\uFEFF${JSON.stringify({ pane_id: "other", command: "/compact", requested_at: 1000 })}`,
+      "utf8",
+    );
+    assert.equal(consumeExplicitRequest(reqDir, stateDir, "c-pane", "w1:p9", 1010), null);
+    assert.equal(fs.existsSync(path.join(reqDir, "c-pane.json")), false);
+
+    fs.writeFileSync(
+      path.join(reqDir, "c-exp.json"),
+      JSON.stringify({ pane_id: "w1:p9", command: "/compact", requested_at: 100 }),
+      "utf8",
+    );
+    assert.equal(consumeExplicitRequest(reqDir, stateDir, "c-exp", "w1:p9", 1000), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

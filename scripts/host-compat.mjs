@@ -3,9 +3,88 @@ import os from "node:os";
 import path from "node:path";
 
 /**
+ * Strip a leading UTF-8 BOM (`\uFEFF`) if present.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/**
+ * Read and parse a JSON file safely, stripping a leading UTF-8 BOM.
+ * Returns `null` when missing, unreadable, or malformed.
+ * @param {string} filePath
+ * @returns {any | null}
+ */
+export function readJsonFileSafe(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(stripBom(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write UTF-8 content atomically via a per-PID temp file, cleaning up the temp
+ * file if the rename fails (e.g., transient lock on Windows).
+ * @param {string} filePath
+ * @param {string} content
+ */
+export function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+/**
+ * Detect whether a hook stdin payload originates from a spawned subagent.
+ * @param {any} payload
+ * @returns {boolean}
+ */
+export function isSubagentPayload(payload) {
+  if (payload?.isSubagent === true) return true;
+  return typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim().length > 0;
+}
+
+/**
+ * Resolve the `.gemini` root directory, honoring `GEMINI_HOME` when set.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {string}
+ */
+export function resolveGeminiHome(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? os.homedir();
+  const override = (env.GEMINI_HOME || "").trim();
+  return override ? path.resolve(override) : path.join(home, ".gemini");
+}
+
+/**
+ * Resolve the global Antigravity config directory (`<GEMINI_HOME>/config`).
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {string}
+ */
+export function resolveGeminiConfigDir(opts = {}) {
+  return path.join(resolveGeminiHome(opts), "config");
+}
+
+/**
  * Detect Antigravity runtime surface from transcript path or environment.
+ * Canonical surface tokens: "cli" | "ide" | "app" | "unknown".
  * @param {{ transcriptPath?: string, env?: NodeJS.ProcessEnv }} [opts]
- * @returns {"cli" | "ide" | "desktop" | "unknown"}
+ * @returns {"cli" | "ide" | "app" | "unknown"}
  */
 export function detectSurface(opts = {}) {
   const env = opts.env ?? process.env;
@@ -20,7 +99,7 @@ export function detectSurface(opts = {}) {
   for (const probe of [tp, appData]) {
     if (probe.includes("/antigravity-cli/") || probe.endsWith("/antigravity-cli")) return "cli";
     if (probe.includes("/antigravity-ide/") || probe.endsWith("/antigravity-ide")) return "ide";
-    if (probe.includes("/antigravity/") || probe.endsWith("/antigravity")) return "desktop";
+    if (probe.includes("/antigravity/") || probe.endsWith("/antigravity")) return "app";
   }
   if (lsVer.startsWith("cli-")) return "cli";
   if (lsVer.startsWith("ide-")) return "ide";
@@ -29,13 +108,14 @@ export function detectSurface(opts = {}) {
 
 /**
  * Resolve writable state and request directories cleanly across Linux, WSL, and Windows.
- * Prefers Antigravity's PLUGIN_DATA when present, falling back to os.tmpdir().
+ * Prefers Antigravity's PLUGIN_DATA when present, falling back to a per-UID os.tmpdir() subdir.
  * @param {NodeJS.ProcessEnv} [env]
  */
 export function resolveDataDirs(env = process.env) {
   const override = (env.AGY_WORKFLOW_HYGIENE_DATA_DIR || "").trim();
   const pluginData = (env.PLUGIN_DATA || "").trim();
-  const base = override || pluginData || path.join(os.tmpdir(), "agy-workflow-hygiene");
+  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const base = override || pluginData || path.join(os.tmpdir(), `agy-workflow-hygiene${uidSuffix}`);
   return {
     baseDir: base,
     stateDir: path.join(base, "state"),
@@ -54,7 +134,7 @@ export function resolveConversationId(env = process.env) {
   const rawMeta = (env.ANTIGRAVITY_SOURCE_METADATA || "").trim();
   if (!rawMeta) return "";
   try {
-    const parsed = JSON.parse(rawMeta);
+    const parsed = JSON.parse(stripBom(rawMeta));
     const id = parsed?.conversationId || parsed?.tool?.conversationId || "";
     return typeof id === "string" ? id.trim() : "";
   } catch {
@@ -74,8 +154,12 @@ export function isWslUncPath(cwd) {
   return norm.startsWith("\\\\wsl$\\") || norm.startsWith("\\\\wsl.localhost\\");
 }
 
+const MAX_FIRST_LINE_BYTES = 256 * 1024;
+const FIRST_LINE_CHUNK_BYTES = 64 * 1024;
+
 /**
  * Detect whether a transcript.jsonl belongs to a spawned subagent conversation.
+ * Strips UTF-8 BOM and reads incrementally up to 256 KiB if line 0 exceeds 64 KiB.
  * @param {string} transcriptPath
  * @returns {boolean}
  */
@@ -84,11 +168,28 @@ export function isSubagentTranscript(transcriptPath) {
   try {
     const fd = fs.openSync(transcriptPath, "r");
     try {
-      const buf = Buffer.alloc(65536);
-      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-      if (bytesRead <= 0) return false;
-      const chunk = buf.subarray(0, bytesRead).toString("utf8");
-      const firstLine = (chunk.split(/\r?\n/, 1)[0] || "").trim();
+      const chunks = [];
+      let total = 0;
+      let newlineOffset = -1;
+      while (total < MAX_FIRST_LINE_BYTES) {
+        const toRead = Math.min(FIRST_LINE_CHUNK_BYTES, MAX_FIRST_LINE_BYTES - total);
+        const buf = Buffer.alloc(toRead);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, total);
+        if (bytesRead <= 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        const nlIdx = slice.indexOf(0x0a);
+        if (nlIdx !== -1) {
+          chunks.push(slice.subarray(0, nlIdx));
+          newlineOffset = total + nlIdx;
+          break;
+        }
+        chunks.push(slice);
+        total += bytesRead;
+      }
+      if (chunks.length === 0) return false;
+      const lineBuf = Buffer.concat(chunks);
+      if (newlineOffset === -1 && total >= MAX_FIRST_LINE_BYTES) return false;
+      const firstLine = stripBom(lineBuf.toString("utf8")).trim();
       if (!firstLine) return false;
       const ev = JSON.parse(firstLine);
       if (ev?.type === "SYSTEM_MESSAGE" && ev?.source === "SYSTEM") {
@@ -105,13 +206,15 @@ export function isSubagentTranscript(transcriptPath) {
 
 /**
  * Discover Antigravity brain directories across CLI, IDE, and Desktop 2.0 App.
+ * Honors `GEMINI_HOME` and `ANTIGRAVITY_APP_DATA_DIR`, treating "desktop" as an alias for "app".
  * @param {{ surface?: string, brainDir?: string | null, env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
  * @returns {Array<{ surface: string, dir: string }>}
  */
 export function discoverBrainDirs(opts = {}) {
   const env = opts.env ?? process.env;
   const home = opts.homeDir ?? os.homedir();
-  const surface = (opts.surface ?? "all").toLowerCase();
+  const rawSurface = (opts.surface ?? "all").toLowerCase();
+  const surface = rawSurface === "desktop" ? "app" : rawSurface;
 
   if (opts.brainDir) {
     return [{ surface: "custom", dir: path.resolve(opts.brainDir) }];
@@ -128,11 +231,14 @@ export function discoverBrainDirs(opts = {}) {
     }
   };
 
-  if (env.ANTIGRAVITY_APP_DATA_DIR && (surface === "all" || surface === detectSurface({ env }))) {
-    add(detectSurface({ env }), path.join(env.ANTIGRAVITY_APP_DATA_DIR, "brain"));
+  if (env.ANTIGRAVITY_APP_DATA_DIR) {
+    const appSurf = detectSurface({ env });
+    if (surface === "all" || surface === appSurf) {
+      add(appSurf, path.join(env.ANTIGRAVITY_APP_DATA_DIR, "brain"));
+    }
   }
 
-  const geminiRoot = path.join(home, ".gemini");
+  const geminiRoot = resolveGeminiHome({ env, homeDir: home });
   const mapping = [
     ["cli", path.join(geminiRoot, "antigravity-cli", "brain")],
     ["ide", path.join(geminiRoot, "antigravity-ide", "brain")],
@@ -140,9 +246,38 @@ export function discoverBrainDirs(opts = {}) {
   ];
 
   for (const [surf, dir] of mapping) {
-    if (surface === "all" || surface === surf || (surface === "desktop" && surf === "app")) {
+    if (surface === "all" || surface === surf) {
       add(surf, dir);
     }
   }
+  return candidates;
+}
+
+/**
+ * Discover existing builtin skill directories across CLI, IDE, and Desktop App.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {string[]}
+ */
+export function discoverBuiltinSkillDirs(opts = {}) {
+  const env = opts.env ?? process.env;
+  const geminiRoot = resolveGeminiHome(opts);
+  const candidates = [];
+  const seen = new Set();
+  const add = (dir) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) return;
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      seen.add(resolved);
+      candidates.push(resolved);
+    }
+  };
+
+  if (env.ANTIGRAVITY_APP_DATA_DIR) {
+    add(path.join(env.ANTIGRAVITY_APP_DATA_DIR, "builtin", "skills"));
+  }
+  add(path.join(geminiRoot, "antigravity-cli", "builtin", "skills"));
+  add(path.join(geminiRoot, "antigravity-ide", "builtin", "skills"));
+  add(path.join(geminiRoot, "antigravity", "builtin", "skills"));
   return candidates;
 }

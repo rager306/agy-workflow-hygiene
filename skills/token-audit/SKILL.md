@@ -34,8 +34,8 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
 2. Compare the measured metrics against the targets from `rules/AGENTS.md` (R1–R8):
    - Root vs. Subagent spend & model mix: check that mechanical `research` scouting uses `flash` instead of running 100% of subagents on flagship models.
    - Turn-1 root baseline, skill footprint & global MCP servers: watch for bloated startup prompt baselines, `Duplicate skills == 0`, unused active user skills (convert to manual-only via `disable-model-invocation: true` so `/skill-name` still works at 0 Turn-1 tokens), and unused enabled MCP servers (suspend via `agy mcp disable <name>`).
-   - Non-checkpoint cache drops (`>25K` uncached_in with `<70%` cache retention): separate `<120s` mid-work invalidations from `>=120s` idle TTL decay.
-   - Single-tool exploratory turns: target `< 15%` (including standalone `update_steps` and wrapper-prefixed shell commands).
+   - Non-checkpoint cache drops (`>25K` uncached_in with `<70%` cache retention): separate `<120s` mid-work invalidations from `>=120s` idle TTL decay and inspect cause attribution (`wakeup`, `user`, `tool`, `other`).
+   - Genuine unbatched single-tool turns (excluding R5-compliant chained `run_command` scripts): target `< 15%` and watch passive `>=3` consecutive streak telemetry (`streaks(>=3)`, `max`).
    - Zero-tool wait/status turns & standalone `schedule` / `manage_task(status)` / MCP `index_repository(status)` polls: target minimal (`manage_task(status) == 0` within timeout).
    - Context growth (`avg cache_read/turn`): avoid premature `/compact` below `~250K`; inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`, soft boundary signal at `360K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
    - Oversized command outputs (`>10 KiB`): check for uncompacted `codex exec`, bare `gh run watch`, unbounded `rg`/`grep`, verbose test runners, raw indexer progress bars, unfiltered JSON harness reports, or noisy `cargo deny`.
