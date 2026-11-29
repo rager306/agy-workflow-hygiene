@@ -1,0 +1,18 @@
+{
+  "workflow-hygiene-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/herdr-compact-hook.mjs pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/herdr-compact-hook.mjs stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

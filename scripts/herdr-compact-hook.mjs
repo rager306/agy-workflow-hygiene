@@ -1,0 +1,708 @@
+#!/usr/bin/env node
+/**
+ * Cross-platform Antigravity (AGY) lifecycle hook:
+ *   1. PreInvocation (Ubuntu CLI, Windows IDE, Windows+WSL):
+ *      - After a new CHECKPOINT, injects a deterministic workspace git ledger
+ *        (branch + modified/untracked summary) so post-compaction turns do not
+ *        hallucinate evicted file state.
+ *      - Inside Herdr (HERDR_ENV=1), renders a 0-token Context Guard warning in
+ *        the TUI when active tokens cross 85% of the turn-boundary threshold.
+ *   2. Stop (Herdr on Linux/WSL only — instant no-op on Windows / non-Herdr):
+ *      - When fullyIdle=true, terminationReason=NO_TOOL_CALL, HERDR_ENV=1,
+ *        HERDR_PANE_ID is set, and conversation is root (not subagent):
+ *        consumes an explicit compact-seam request OR triggers threshold
+ *        compaction once active tokens >= threshold (default 360K).
+ *      - Spawns a detached `dispatch` worker so `Stop` returns immediately.
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isWslUncPath, resolveDataDirs } from "./host-compat.mjs";
+
+export const DEFAULT_THRESHOLD_STR = "360K";
+export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
+export const REQUEST_MAX_AGE_SECONDS = 600;
+export const DISPATCH_COOLDOWN_SECONDS = 120;
+export const TAIL_READ_BYTES = 512 * 1024;
+export const GIT_LEDGER_TIMEOUT_MS = 1500;
+
+export const OVERLAY_MARKERS = [
+  "esc Close",
+  "esc to cancel",
+  "Enter to select",
+  "pgup/pgdown",
+  "Do you want to",
+  "Allow once",
+  "Allow always",
+  "Yes, allow",
+];
+
+export const EMPTY_PROMPT_PREFIXES = [
+  "Auto mode:",
+  "Default mode:",
+  "Plan mode:",
+  "Accept-edits mode:",
+  "Ask before",
+  "Nothing to compact yet.",
+  "Context compacted",
+  "Type a message",
+  "Send a message",
+];
+
+const RULE_LINE_RE = /^─{20,}$/;
+const COMPACT_CMD_RE = /^\/compact(?:\s|$)/;
+
+function logLine(stateDir, filename, msg) {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const filePath = path.join(stateDir, filename);
+    if (fs.existsSync(filePath) && fs.statSync(filePath).size > 256 * 1024) {
+      const old = fs.readFileSync(filePath, "utf8").split(/\r?\n/).slice(-200);
+      fs.writeFileSync(filePath, `${old.join("\n")}\n`, "utf8");
+    }
+    const ts = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    fs.appendFileSync(filePath, `[${ts}] ${msg}\n`, "utf8");
+  } catch {
+    // Hooks must never fail on logging.
+  }
+}
+
+export function parseTokenSpec(raw, baseWindow = DEFAULT_CONTEXT_WINDOW) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (["0", "off", "false", "disabled", "none"].includes(s)) return 0;
+
+  const parseNum = (str) => {
+    const n = Number(str);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  if (s.endsWith("%")) {
+    const pct = parseNum(s.slice(0, -1));
+    if (pct == null) return null;
+    return pct <= 0 ? 0 : Math.trunc((baseWindow * pct) / 100);
+  }
+  if (s.endsWith("k")) {
+    const val = parseNum(s.slice(0, -1));
+    return val == null ? null : Math.max(0, Math.trunc(val * 1_000));
+  }
+  if (s.endsWith("m")) {
+    const val = parseNum(s.slice(0, -1));
+    return val == null ? null : Math.max(0, Math.trunc(val * 1_000_000));
+  }
+  const val = parseNum(s);
+  return val == null ? null : Math.max(0, Math.trunc(val));
+}
+
+export function resolveThreshold(env = process.env) {
+  const explicit = parseTokenSpec(env.AGY_HERDR_AUTO_COMPACT_THRESHOLD);
+  if (explicit !== null) return explicit;
+
+  const defaultVal = parseTokenSpec(DEFAULT_THRESHOLD_STR) ?? 360_000;
+  const override = parseTokenSpec(env.AGY_CLI_AUTO_COMPACT_OVERRIDE);
+  if (override && override < defaultVal + 60_000) {
+    return Math.max(160_000, override - 60_000);
+  }
+  return defaultVal;
+}
+
+export function normalizeUserText(raw) {
+  let text = String(raw ?? "").trim();
+  if (text.startsWith("<USER_REQUEST>")) {
+    text = text.slice("<USER_REQUEST>".length).trim();
+  }
+  if (text.endsWith("</USER_REQUEST>")) {
+    text = text.slice(0, -"</USER_REQUEST>".length).trim();
+  }
+  return text;
+}
+
+export function isCompactInput(raw) {
+  if (typeof raw !== "string") return false;
+  return COMPACT_CMD_RE.test(normalizeUserText(raw));
+}
+
+export function isSubagentPayload(payload) {
+  if (payload?.isSubagent === true) return true;
+  if (typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim()) {
+    return true;
+  }
+  return false;
+}
+
+export function isSubagentTranscript(transcriptPath) {
+  try {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.alloc(65536);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return false;
+      const chunk = buf.subarray(0, bytesRead).toString("utf8");
+      const firstLine = (chunk.split(/\r?\n/, 1)[0] || "").trim();
+      if (!firstLine) return false;
+      const ev = JSON.parse(firstLine);
+      if (ev?.type === "SYSTEM_MESSAGE" && ev?.source === "SYSTEM") {
+        return String(ev.content ?? "").includes("not actually sent by the user");
+      }
+      return false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export function scanLinesForMetrics(lines) {
+  let lastCkptStep = -1;
+  let lastUserStep = -1;
+  let lastUserText = "";
+  const plannerEvents = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev !== "object") continue;
+    const stepIdx = typeof ev.step_index === "number" ? ev.step_index : -1;
+
+    if (ev.type === "CHECKPOINT") {
+      if (stepIdx >= lastCkptStep) lastCkptStep = stepIdx;
+    } else if (ev.type === "USER_INPUT") {
+      if (stepIdx >= lastUserStep) {
+        lastUserStep = stepIdx;
+        lastUserText = String(ev.content ?? "");
+      }
+    } else if (ev.type === "PLANNER_RESPONSE") {
+      const inp = Number(ev.input_tokens || 0);
+      const cr = Number(ev.cache_read_tokens || 0);
+      plannerEvents.push([stepIdx, inp + cr]);
+    }
+  }
+
+  const afterCkpt = plannerEvents.filter(([s]) => s > lastCkptStep).map(([, tok]) => tok);
+  const activeTokens = afterCkpt.length > 0 ? afterCkpt[afterCkpt.length - 1] : 0;
+
+  return {
+    last_checkpoint_step: lastCkptStep,
+    last_user_step: lastUserStep,
+    last_user_text: lastUserText,
+    active_tokens: activeTokens,
+    planner_turns_since_checkpoint: afterCkpt.length,
+    saw_any: plannerEvents.length > 0 || lastCkptStep >= 0 || lastUserStep >= 0,
+  };
+}
+
+export function readTranscriptMetrics(transcriptPath) {
+  const empty = {
+    last_checkpoint_step: -1,
+    last_user_step: -1,
+    last_user_text: "",
+    active_tokens: 0,
+    planner_turns_since_checkpoint: 0,
+    saw_any: false,
+  };
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return empty;
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile()) return empty;
+    if (stat.size > TAIL_READ_BYTES) {
+      const fd = fs.openSync(transcriptPath, "r");
+      try {
+        const buf = Buffer.alloc(TAIL_READ_BYTES);
+        const bytesRead = fs.readSync(fd, buf, 0, TAIL_READ_BYTES, stat.size - TAIL_READ_BYTES);
+        const chunk = buf.subarray(0, bytesRead).toString("utf8");
+        const lines = chunk.split(/\r?\n/).slice(1);
+        const metrics = scanLinesForMetrics(lines);
+        if (metrics.saw_any) return metrics;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const content = fs.readFileSync(transcriptPath, "utf8");
+    return scanLinesForMetrics(content.split(/\r?\n/));
+  } catch {
+    return empty;
+  }
+}
+
+function loadConvState(stateDir, convId) {
+  const filePath = path.join(stateDir, `${convId}.json`);
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+  } catch {
+    // ignore corrupt state
+  }
+  return {};
+}
+
+function saveConvState(stateDir, convId, state) {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const filePath = path.join(stateDir, `${convId}.json`);
+    const tmpPath = `${filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // fail open
+  }
+}
+
+export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec = Date.now() / 1000) {
+  const candidates = [path.join(requestDir, `${convId}.json`)];
+  if (process.platform !== "win32") {
+    const legacy = path.join("/tmp/agy-compact-request", `${convId}.json`);
+    if (legacy !== candidates[0]) candidates.push(legacy);
+  }
+
+  const reqPath = candidates.find((p) => fs.existsSync(p));
+  if (!reqPath) return null;
+
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(reqPath, "utf8"));
+  } catch {
+    try {
+      fs.rmSync(reqPath, { force: true });
+    } catch {}
+    return null;
+  }
+  try {
+    fs.rmSync(reqPath, { force: true });
+  } catch {}
+
+  if (!raw || typeof raw !== "object") return null;
+  const requestedAt = Number(raw.requested_at || 0);
+  if (requestedAt && nowSec - requestedAt > REQUEST_MAX_AGE_SECONDS) {
+    logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} ignored expired compact request`);
+    return null;
+  }
+  const reqPane = raw.pane_id;
+  if (typeof reqPane === "string" && reqPane && reqPane !== paneId) {
+    logLine(
+      stateDir,
+      "hook.log",
+      `stop conv=${convId.slice(0, 8)} ignored compact request for pane ${reqPane} != ${paneId}`,
+    );
+    return null;
+  }
+  let cmd = String(raw.command || "/compact").trim();
+  if (!COMPACT_CMD_RE.test(cmd)) cmd = "/compact";
+  return { ...raw, command: cmd };
+}
+
+export function collectGitLedger(cwd) {
+  if (!cwd) return null;
+  if (process.platform === "win32" && isWslUncPath(cwd)) return null;
+  try {
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
+    const branchRes = spawnSync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], {
+      encoding: "utf8",
+      timeout: GIT_LEDGER_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    if (branchRes.status !== 0) return null;
+    const branch = (branchRes.stdout || "").trim() || "HEAD";
+
+    const statusRes = spawnSync("git", ["-C", cwd, "status", "--short"], {
+      encoding: "utf8",
+      timeout: GIT_LEDGER_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    const lines = String(statusRes.stdout || "")
+      .split(/\r?\n/)
+      .filter((ln) => ln.trim().length > 0);
+
+    let statusSummary;
+    if (lines.length === 0) {
+      statusSummary = "clean working tree";
+    } else {
+      const shown = lines.slice(0, 25);
+      const extra = lines.length - shown.length;
+      statusSummary = shown.join("; ");
+      if (extra > 0) statusSummary += ` (+${extra} more)`;
+    }
+    return `branch \`${branch}\`, git status: ${statusSummary}`;
+  } catch {
+    return null;
+  }
+}
+
+export function isPromptReadyAndEmpty(screenText) {
+  const lines = String(screenText ?? "")
+    .split(/\r?\n/)
+    .map((ln) => ln.replace(/\s+$/, ""));
+  const nonEmpty = lines.filter((ln) => ln.trim().length > 0);
+  const tailFooter = nonEmpty.slice(-6).join("\n");
+  for (const marker of OVERLAY_MARKERS) {
+    if (tailFooter.includes(marker)) {
+      return [false, `overlay_open(${marker})`];
+    }
+  }
+
+  const ruleIndices = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (RULE_LINE_RE.test(lines[i].trim())) ruleIndices.push(i);
+  }
+  if (ruleIndices.length < 2) {
+    return [false, "prompt_box_not_found"];
+  }
+
+  const start = ruleIndices[ruleIndices.length - 2] + 1;
+  const end = ruleIndices[ruleIndices.length - 1];
+  const bodyLines = lines
+    .slice(start, end)
+    .map((ln) => ln.trim())
+    .filter((ln) => ln.length > 0);
+
+  if (bodyLines.length === 0) return [true, "empty_box"];
+  if (bodyLines.length > 1) return [false, `multiline_draft(${bodyLines.length} lines)`];
+
+  let promptLine = bodyLines[0];
+  if (promptLine.startsWith(">")) promptLine = promptLine.slice(1).trim();
+  if (!promptLine) return [true, "empty_prompt"];
+  for (const prefix of EMPTY_PROMPT_PREFIXES) {
+    if (promptLine.startsWith(prefix)) return [true, `placeholder(${prefix})`];
+  }
+  return [false, `user_draft(${JSON.stringify(promptLine.slice(0, 40))})`];
+}
+
+export function handlePreInvocation(payload, env = process.env) {
+  if (Number(payload?.invocationNum || 0) !== 0) return {};
+  if (isSubagentPayload(payload)) return {};
+  if (isCompactInput(payload?.lastUserInput)) return {};
+
+  const convId = String(payload?.conversationId || "").trim();
+  const tpath = String(payload?.transcriptPath || "").trim();
+  if (!convId || !tpath) return {};
+  if (isSubagentTranscript(tpath)) return {};
+
+  const { stateDir } = resolveDataDirs(env);
+  const metrics = readTranscriptMetrics(tpath);
+  const state = loadConvState(stateDir, convId);
+  const injectSteps = [];
+  let stateDirty = false;
+
+  const lastCkpt = metrics.last_checkpoint_step;
+  if (
+    lastCkpt >= 0 &&
+    metrics.planner_turns_since_checkpoint === 0 &&
+    state.last_recovered_checkpoint_step !== lastCkpt
+  ) {
+    const cwd = String(payload?.cwd || "");
+    const ledger = collectGitLedger(cwd);
+    const ledgerPart = ledger ? ` Workspace \`${cwd}\`: ${ledger}.` : "";
+    const sysMsg =
+      "[Post-Compaction State Ledger] Pre-checkpoint raw file reads and command outputs " +
+      "were evicted by compaction. Re-read files before quoting exact lines or symbols." +
+      ledgerPart;
+    const userMd = ledger
+      ? `> **Post-Compaction Ledger:** \`${ledger}\``
+      : "> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines.";
+
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: sysMsg,
+        metadata: { user_markdown: userMd },
+      },
+    });
+    state.last_recovered_checkpoint_step = lastCkpt;
+    stateDirty = true;
+  }
+
+  const threshold = resolveThreshold(env);
+  const activeTokens = metrics.active_tokens;
+  if (
+    threshold > 0 &&
+    env.HERDR_ENV === "1" &&
+    activeTokens >= Math.trunc(threshold * 0.85) &&
+    state.last_warned_checkpoint_step !== lastCkpt
+  ) {
+    const pct = Math.round((100 * activeTokens) / threshold);
+    const userMd =
+      `> **Context Guard:** \`${Math.trunc(activeTokens / 1000)}K / ${Math.trunc(threshold / 1000)}K\` (${pct}%) — ` +
+      "auto-`/compact` will run cleanly at the next idle turn boundary inside Herdr.";
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: "",
+        metadata: { user_markdown: userMd },
+      },
+    });
+    state.last_warned_checkpoint_step = lastCkpt;
+    stateDirty = true;
+  }
+
+  if (stateDirty) saveConvState(stateDir, convId, state);
+  return injectSteps.length > 0 ? { injectSteps } : {};
+}
+
+export function handleStop(payload, env = process.env, opts = {}) {
+  if (env.HERDR_ENV !== "1") return {};
+  const paneId = String(env.HERDR_PANE_ID || "").trim();
+  if (!paneId) return {};
+  if (payload?.fullyIdle !== true) return {};
+  if (payload?.terminationReason !== "NO_TOOL_CALL") return {};
+  if (isSubagentPayload(payload)) return {};
+  if (isCompactInput(payload?.lastUserInput)) return {};
+
+  const convId = String(payload?.conversationId || "").trim();
+  const tpath = String(payload?.transcriptPath || "").trim();
+  if (!convId || !tpath) return {};
+  if (isSubagentTranscript(tpath)) return {};
+
+  const metrics = readTranscriptMetrics(tpath);
+  if (isCompactInput(metrics.last_user_text)) return {};
+
+  const { stateDir, requestDir } = resolveDataDirs(env);
+  const nowSec = opts.nowSec ?? Date.now() / 1000;
+  const explicitReq = consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec);
+  const state = loadConvState(stateDir, convId);
+
+  let commandText;
+  let reason;
+  if (explicitReq !== null) {
+    commandText = explicitReq.command;
+    reason = `agent-request(${explicitReq.reason || "explicit"})`;
+  } else {
+    const threshold = resolveThreshold(env);
+    const activeTokens = metrics.active_tokens;
+    if (threshold <= 0 || activeTokens < threshold) return {};
+    if (
+      state.last_dispatch_checkpoint_step === metrics.last_checkpoint_step &&
+      (state.last_dispatch_user_step === metrics.last_user_step ||
+        nowSec - Number(state.last_dispatch_ts || 0) < DISPATCH_COOLDOWN_SECONDS)
+    ) {
+      logLine(
+        stateDir,
+        "hook.log",
+        `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`,
+      );
+      return {};
+    }
+    commandText = "/compact";
+    reason = `threshold(${activeTokens}>=${threshold})`;
+  }
+
+  state.last_dispatch_checkpoint_step = metrics.last_checkpoint_step;
+  state.last_dispatch_user_step = metrics.last_user_step;
+  state.last_dispatch_ts = nowSec;
+  saveConvState(stateDir, convId, state);
+
+  const scriptPath = fileURLToPath(import.meta.url);
+  const dispatchArgs = [
+    scriptPath,
+    "dispatch",
+    "--pane",
+    paneId,
+    "--conv",
+    convId,
+    "--transcript",
+    tpath,
+    "--expected-ckpt",
+    String(metrics.last_checkpoint_step),
+    "--expected-user-step",
+    String(metrics.last_user_step),
+    "--command",
+    commandText,
+    "--reason",
+    reason,
+  ];
+
+  if (typeof opts.spawnDispatch === "function") {
+    opts.spawnDispatch(dispatchArgs);
+  } else {
+    const child = spawn(process.execPath, dispatchArgs, {
+      detached: true,
+      stdio: "ignore",
+      env,
+      windowsHide: true,
+    });
+    child.unref();
+  }
+  logLine(
+    stateDir,
+    "hook.log",
+    `stop conv=${convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${reason}`,
+  );
+  return {};
+}
+
+function runHerdr(args, timeoutMs = 10_000, env = process.env) {
+  const herdrBin = env.HERDR_BIN_PATH || "herdr";
+  return spawnSync(herdrBin, args, {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    env,
+    windowsHide: true,
+  });
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function parseDispatchArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const key = argv[i];
+    if (key.startsWith("--") && i + 1 < argv.length) {
+      out[key.slice(2)] = argv[i + 1];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function handleDispatch(argv, env = process.env) {
+  const args = parseDispatchArgs(argv);
+  const { stateDir } = resolveDataDirs(env);
+  const paneId = args.pane || "";
+  const convId = args.conv || "";
+  const tpath = args.transcript || "";
+  const expectedCkpt = Number(args["expected-ckpt"]);
+  const expectedUserStep = Number(args["expected-user-step"]);
+  const commandText = args.command || "/compact";
+  const reason = args.reason || "auto";
+
+  sleepMs(600);
+
+  const waitRes = runHerdr(
+    ["agent", "wait", paneId, "--until", "idle", "--until", "done", "--timeout", "15000"],
+    20_000,
+    env,
+  );
+  if (waitRes.status !== 0) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} reason=${reason} wait_failed rc=${waitRes.status}`,
+    );
+    return 0;
+  }
+
+  const getRes = runHerdr(["agent", "get", paneId], 5_000, env);
+  if (getRes.status !== 0) {
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} agent_get_failed`);
+    return 0;
+  }
+
+  let agent;
+  try {
+    const info = JSON.parse(getRes.stdout || "{}");
+    agent = info?.result?.agent || {};
+  } catch {
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} invalid_agent_json`);
+    return 0;
+  }
+
+  if (agent.agent !== "agy" || !["idle", "done"].includes(agent.agent_status)) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} agent=${agent.agent} status=${agent.agent_status}`,
+    );
+    return 0;
+  }
+
+  const sessId = agent?.agent_session?.session_id;
+  if (typeof sessId === "string" && sessId && sessId !== convId) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} session_mismatch pane_sess=${sessId.slice(0, 8)}`,
+    );
+    return 0;
+  }
+
+  const readRes = runHerdr(["agent", "read", paneId, "--source", "visible", "--lines", "18"], 5_000, env);
+  if (readRes.status !== 0) {
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} agent_read_failed`);
+    return 0;
+  }
+
+  const [okPrompt, promptDetail] = isPromptReadyAndEmpty(readRes.stdout || "");
+  if (!okPrompt) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} reason=${reason} prompt_busy=${promptDetail}`,
+    );
+    return 0;
+  }
+
+  const latest = readTranscriptMetrics(tpath);
+  if (latest.last_checkpoint_step !== expectedCkpt) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} checkpoint_already_advanced`,
+    );
+    return 0;
+  }
+  if (latest.last_user_step !== expectedUserStep) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} newer_user_turn_detected`,
+    );
+    return 0;
+  }
+
+  const promptRes = runHerdr(["agent", "prompt", paneId, commandText], 10_000, env);
+  logLine(
+    stateDir,
+    "dispatch.log",
+    `sent conv=${convId.slice(0, 8)} pane=${paneId} reason=${reason} prompt_check=${promptDetail} rc=${promptRes.status} cmd=${JSON.stringify(commandText.slice(0, 60))}`,
+  );
+  return 0;
+}
+
+function readStdinPayload() {
+  const raw = fs.readFileSync(0, "utf8").trim();
+  if (!raw) return {};
+  const data = JSON.parse(raw);
+  return data && typeof data === "object" ? data : {};
+}
+
+function main() {
+  const [mode, ...rest] = process.argv.slice(2);
+  const { stateDir } = resolveDataDirs(process.env);
+  try {
+    if (mode === "dispatch") {
+      return handleDispatch(rest, process.env);
+    }
+    if (mode !== "pre-invocation" && mode !== "stop") {
+      process.stdout.write("{}\n");
+      return 0;
+    }
+    const payload = readStdinPayload();
+    const out =
+      mode === "pre-invocation"
+        ? handlePreInvocation(payload, process.env)
+        : handleStop(payload, process.env);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return 0;
+  } catch (err) {
+    logLine(stateDir, "hook.log", `error mode=${mode || "unknown"} exc=${String(err)}`);
+    if (mode !== "dispatch") {
+      process.stdout.write("{}\n");
+    }
+    return 0;
+  }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  process.exitCode = main();
+}

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "workflow-hygiene",
+  "displayName": "Workflow Hygiene",
+  "version": "2.0.0",
+  "description": "Token-efficiency and 1x quota-protection rules (R1-R8), cross-platform post-compaction git ledger, Herdr clean-boundary auto-compact hook, and multi-surface transcript auditor.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit my last 10 Antigravity sessions for token waste and 4x custom-agent quota leaks",
+    "Audit the current conversation for context pressure, polling waste, and oversized outputs",
+    "Schedule a clean milestone /compact seam inside Herdr"
+  ],
+  "author": {
+    "name": "Aleksei Podolinnyi",
+    "url": "https://github.com/rager306"
+  },
+  "homepage": "https://github.com/rager306/agy-workflow-hygiene",
+  "repository": "https://github.com/rager306/agy-workflow-hygiene",
+  "license": "MIT",
+  "keywords": [
+    "workflow",
+    "hygiene",
+    "tokens",
+    "quota",
+    "compaction",
+    "herdr",
+    "audit",
+    "productivity"
+  ]
+}

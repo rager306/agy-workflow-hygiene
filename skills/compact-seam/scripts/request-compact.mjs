@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+/**
+ * Schedule a deferred native `/compact` (or `/compact <continue>`) at the end of
+ * the current Antigravity turn inside Herdr.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveConversationId, resolveDataDirs } from "../../../scripts/host-compat.mjs";
+
+export function runRequestCompact(argv, env = process.env) {
+  let continueMsg = "";
+  let reason = "milestone";
+  let cancel = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--continue" && i + 1 < argv.length) {
+      continueMsg = argv[i + 1];
+      i += 1;
+    } else if (arg === "--reason" && i + 1 < argv.length) {
+      reason = argv[i + 1];
+      i += 1;
+    } else if (arg === "--cancel") {
+      cancel = true;
+    }
+  }
+
+  const convId = resolveConversationId(env);
+  if (!convId) {
+    return { code: 1, stderr: "error: ANTIGRAVITY_CONVERSATION_ID is not set\n" };
+  }
+
+  const { requestDir } = resolveDataDirs(env);
+  const reqPath = path.join(requestDir, `${convId}.json`);
+
+  if (cancel) {
+    const removed = fs.existsSync(reqPath);
+    fs.rmSync(reqPath, { force: true });
+    return {
+      code: 0,
+      stdout: `${JSON.stringify({ status: removed ? "cancelled" : "none", conversation_id: convId })}\n`,
+    };
+  }
+
+  if (env.HERDR_ENV !== "1" || !env.HERDR_PANE_ID) {
+    return {
+      code: 1,
+      stderr: "error: not running inside a Herdr-managed pane (HERDR_ENV=1 and HERDR_PANE_ID required)\n",
+    };
+  }
+
+  const cont = continueMsg.trim();
+  const command = cont ? `/compact ${cont}` : "/compact";
+  const payload = {
+    conversation_id: convId,
+    pane_id: env.HERDR_PANE_ID,
+    command,
+    reason,
+    requested_at: Date.now() / 1000,
+  };
+
+  fs.mkdirSync(requestDir, { recursive: true });
+  const tmpPath = `${reqPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, reqPath);
+  return {
+    code: 0,
+    stdout: `${JSON.stringify({ status: "scheduled", ...payload })}\n`,
+  };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const res = runRequestCompact(process.argv.slice(2), process.env);
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  process.exitCode = res.code;
+}

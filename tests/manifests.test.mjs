@@ -1,0 +1,28 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("plugin.json and hooks.json are valid and contain zero custom agents or /root hardcodes", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
+  assert.match(manifest.name, /^[a-z0-9]+(-[a-z0-9]+)*$/);
+  assert.ok(manifest.displayName);
+  assert.ok(manifest.version);
+  assert.ok(manifest.logo);
+  assert.equal(fs.existsSync(path.join(ROOT, manifest.logo)), true);
+  assert.equal(fs.existsSync(path.join(ROOT, "agents")), false, "Must ship zero custom agents (R8 4x quota guard)");
+
+  const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, "hooks.json"), "utf8"));
+  assert.ok(hooks["workflow-hygiene-lifecycle"]);
+  const serializedHooks = JSON.stringify(hooks);
+  assert.equal(serializedHooks.includes("$PLUGIN_ROOT"), false);
+  assert.equal(serializedHooks.includes("${PLUGIN_ROOT}"), false);
+  assert.equal(serializedHooks.includes("python3"), false);
+
+  const rules = fs.readFileSync(path.join(ROOT, "rules", "AGENTS.md"), "utf8");
+  assert.equal(rules.includes("/root/"), false, "Rules must not hardcode root home path"); // leak-check-ignore
+  assert.match(rules, /\*\*R8 —/);
+});

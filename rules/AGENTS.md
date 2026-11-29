@@ -1,0 +1,35 @@
+# Workflow & Token Hygiene (AGY + CE)
+
+Always-on execution discipline derived from Antigravity transcript audits. Applies across Ubuntu CLI (`agy`), Antigravity IDE / App on Windows, and Windows + Ubuntu WSL.
+
+- **R1 — Reactive wakeup, never poll:**
+  - After starting a background command or subagent, never call `manage_task(status)` while still within `NotificationTimeoutSeconds`; continue independent work or end the turn cleanly and wait for reactive wakeup.
+  - For PR CI waits, run one background watch redirected to a log (`gh pr checks <N> --watch --interval 30`) with an appropriate `NotificationTimeoutSeconds` instead of repeated `schedule` + status polling loops.
+  - For async code-indexers (such as `codebase-memory-mcp` `index_repository`), check `status: true` only after completing a batch of independent work, never in back-to-back polling turns.
+- **R2 — Compact CLI output, progress-bar suppression, and JSON summaries:**
+  - Never stream raw progress bars, verbose execution traces, or multi-kilobyte passing JSON rows into tool output. Redirect noisy wrappers (`codex exec -o ...`, indexers, CI monitors) to temp files and print compact summaries (`tail`, `head`, `jq`, or short inline script summaries showing status, counts, and non-passing findings only).
+  - For GitHub Actions (`gh run`), avoid bare `gh run watch`; use `--compact --interval 15` or query `gh run view <id> --json status,conclusion` once ready.
+  - For Rust `cargo deny`, pass `-L error` so duplicate-version trees do not flood context while real errors still fail.
+  - Always bound exploratory shell stdout (`head`, `--limit`, `--stat`, `-q`) instead of dumping unbounded logs into truncated step files.
+- **R3 — Two-stage verification loop and deferred formatting:**
+  - During iterative edits and before code review, run fast crate-/package-scoped checks (typecheck, targeted unit tests, read-only format checks like `cargo fmt --all -- --check` or `prettier --check`).
+  - Run mutating formatters and full-workspace CI gates once at commit/milestone boundaries, not before review-fix rounds that will edit the same files again.
+- **R4 — Coarse reads and post-format re-reads:**
+  - Built-in `read_file` is fast and locally allowlisted; read whole files (up to 800 lines) or 300–600 line spans rather than repeated 50–150 line slices of the same file.
+  - Whenever an auto-formatter mutates a file, re-read the target region once before calling `edit_file` (never edit from stale pre-format memory).
+- **R5 — Zero single-tool exploratory turns:**
+  - Batch all independent `read_file`, search, MCP, and `edit_file` calls in one turn. Chain dependent shell steps (`&&`) and independent read-only checks (`;`) in one command. Do not spend an entire turn on one lone directory listing, grep, `git status`, PR check, or narrow file slice.
+- **R6 — Code graph first and subagent hygiene:**
+  - When a repository is indexed in `codebase-memory-mcp` or a structural graph tool, prefer symbol outlines, snippets, graph search, and call-path traces over blind text greps; reserve `rg`/text search for config files, YAML, docs, and literal strings.
+  - When invoking `invoke_subagent` (for reviews or research), pass the active graph project name (when indexed), the exact target file list, and an explicit instruction to batch-read target files whole in turn 1 rather than issuing fragmented reads or shell greps.
+- **R7 — Boundary compaction, Herdr self-compact, and durable captures:**
+  - Do not compact prematurely below `~250K` tokens unless switching to an unrelated task (empirical measurements show post-compaction rediscovery hurts below `200K`, while the building sweet spot is `300K–450K` and implicit-cache eviction rises above `400K–500K`).
+  - Inside Herdr on Linux/WSL (`HERDR_ENV=1`), the bundled `Stop` hook automatically dispatches `/compact` at clean idle turn boundaries once active context reaches `360K` tokens (override via `AGY_HERDR_AUTO_COMPACT_THRESHOLD`; `0`/`off` disables threshold mode). To schedule `/compact` (or `/compact <next step>`) proactively at a clean milestone seam, use the `compact-seam` skill.
+  - Outside Herdr (Windows IDE, Desktop App, plain CLI), suggest `/compact` or create a handoff at milestone seams once context crosses `~300K–360K` tokens.
+  - Keep durable learnings in their cheapest form (a test, lint rule, or concise project rule).
+- **R8 — Default-agent 1× quota guard, subagent fan-out, and cache warmth:**
+  - Never run routine sessions under a custom agent (`agy --agent <name>`), never ship custom `.agents/agents/*` or plugin `agents/*.md` for general workflows, and do not call `define_subagent` when built-in `self` or `research` suffices: on `agy >= 1.5.17`, custom agents and their subagents intentionally draw **4× Gemini quota**, whereas the default agent + `rules/` + `skills/` + built-in `self`/`research` stay at **1×**.
+  - For multi-perspective reviews and scouts (`ce-code-review`, `ce-doc-review`, research), seed built-in `self` or `research` via `invoke_subagent` with the role brief inline; prefer 2–3 combined lenses over 6–8 narrow leaves on small/medium diffs, and use `Model: "flash"` for mechanical scouting/extraction.
+  - Avoid unnecessary `>60s` idle stalls mid-turn (prompt-cache TTL decay spikes uncached input) and watch `/usage` weekly pools (`GEMINI MODELS` vs `CLAUDE AND GPT MODELS`), lowering `/effort` for routine steps when quota is tight.
+
+> Tip: Add host-specific overrides in `rules/AGENTS.local.md` (with `trigger: always_on` frontmatter; gitignored, preserved across updates).
