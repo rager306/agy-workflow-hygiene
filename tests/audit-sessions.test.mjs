@@ -9,6 +9,8 @@ import {
   findDuplicateSkills,
   findTranscripts,
   formatReport,
+  scanMcpConfig,
+  scanSkillInventory,
 } from "../skills/token-audit/scripts/audit-sessions.mjs";
 
 test("classifyCmd identifies cross-platform, workflow, and wrapped commands", () => {
@@ -263,6 +265,138 @@ test("findDuplicateSkills detects duplicates between user skills and plugin skil
 
     fs.rmSync(userSkill, { recursive: true, force: true });
     assert.deepEqual(findDuplicateSkills({ homeDir: tmp }), []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("scanSkillInventory and scanMcpConfig report Turn-1 footprint, disable-model-invocation, and unused skills/MCPs", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-turn1-footprint-"));
+  try {
+    const usedDir = path.join(tmp, ".agents", "skills", "used-skill");
+    const unusedDir = path.join(tmp, ".agents", "skills", "bloated-unused");
+    const manualDir = path.join(tmp, ".agents", "skills", "manual-only");
+    const plugDir = path.join(tmp, ".gemini", "config", "plugins", "demo-plugin", "skills", "plug-skill");
+    const disabledPlugDir = path.join(tmp, ".gemini", "config", "plugins", "off-plugin", "skills", "off-skill");
+    const defaultOffPlugDir = path.join(
+      tmp,
+      ".gemini",
+      "config",
+      "plugins",
+      "manifest-off",
+      "skills",
+      "manifest-off-skill",
+    );
+    const cfgDir = path.join(tmp, ".gemini", "config");
+    const logDir = path.join(tmp, ".gemini", "antigravity-cli", "brain", "conv-fp-1", ".system_generated", "logs");
+    for (const d of [usedDir, unusedDir, manualDir, plugDir, disabledPlugDir, defaultOffPlugDir, cfgDir, logDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    fs.writeFileSync(
+      path.join(usedDir, "SKILL.md"),
+      '\uFEFF---\r\nname: "used-skill" \r\ndescription: >-\r\n  Frequently read skill.\r\n---\r\n# Body\r\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(unusedDir, "SKILL.md"),
+      `---\nname: bloated-unused\ndescription: "${"Detailed unused description ".repeat(10)}"\n---\n# Body\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(manualDir, "SKILL.md"),
+      '---\nname: manual-only\ndescription: Invoked only via slash command.\ndisable-model-invocation: "true"\n---\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(plugDir, "SKILL.md"),
+      "---\nname: plug-skill\ndescription: Plugin skill.\n---\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(disabledPlugDir, "SKILL.md"),
+      "---\nname: off-skill\ndescription: Should be skipped via config.json.\n---\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(defaultOffPlugDir, "SKILL.md"),
+      "---\nname: manifest-off-skill\ndescription: Should be skipped via plugin.json disabled.\n---\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmp, ".gemini", "config", "plugins", "manifest-off", "plugin.json"),
+      JSON.stringify({ name: "manifest-off", disabled: true }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "config.json"),
+      `\uFEFF${JSON.stringify({ plugins: { "off-plugin": { enabled: false } } })}`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "mcp_config.json"),
+      `\uFEFF${JSON.stringify({
+        mcpServers: {
+          "codebase-memory-mcp": { command: "cbm" },
+          "docs-mcp": { command: "docs" },
+          "idle-mcp": { command: "idle" },
+          "suspended-mcp": { command: "old", disabled: true },
+        },
+      })}`,
+      "utf8",
+    );
+    const badMcpPath = path.join(tmp, "broken-mcp.json");
+    fs.writeFileSync(badMcpPath, "{not-valid-json", "utf8");
+
+    const winSkillPath = "C:\\Users\\dev\\.agents\\skills\\Used-Skill\\SKILL.md"; // leak-check-ignore
+    const transcript = `${[
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        input_tokens: 18000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(winSkillPath) } },
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: JSON.stringify("codebase-memory-mcp"), ToolName: JSON.stringify("search_graph") },
+          },
+          { name: "read_resource", args: { ServerName: JSON.stringify("docs-mcp"), Uri: JSON.stringify("doc://1") } },
+        ],
+      }),
+    ].join("\n")}\n`;
+    fs.writeFileSync(path.join(logDir, "transcript.jsonl"), transcript, "utf8");
+
+    const inv = scanSkillInventory({ homeDir: tmp });
+    assert.equal(inv.activeCount, 3);
+    assert.equal(inv.manualOnlyCount, 1);
+    assert.equal(inv.bySource.user, 2);
+    assert.equal(inv.bySource.plugins, 1);
+    assert.ok(inv.estTokens > 50);
+
+    const mcp = scanMcpConfig({ homeDir: tmp });
+    assert.deepEqual(mcp, {
+      enabled: ["codebase-memory-mcp", "docs-mcp", "idle-mcp"],
+      disabled: ["suspended-mcp"],
+    });
+    assert.equal(scanMcpConfig({ mcpConfigPath: path.join(tmp, "missing.json") }), null);
+    assert.equal(scanMcpConfig({ mcpConfigPath: badMcpPath }), null);
+
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "all", sessions: 10 });
+    const report = auditTranscriptFiles(entries);
+    assert.equal(report.skillReads.get("used-skill"), 1);
+    assert.equal(report.mcpServerCalls.get("codebase-memory-mcp"), 1);
+    assert.equal(report.mcpServerCalls.get("docs-mcp"), 1);
+
+    const text = formatReport(report, { skillInventory: inv, mcpConfig: mcp });
+    assert.match(
+      text,
+      /Turn-1 skill footprint: 3 active \(~[0-9,]+ tok; user=2, plugins=1, builtin=0\), 1 manual-only/,
+    );
+    assert.match(text, /Unused active user skills \(0 reads in window\): 1\/2 \[bloated-unused\(~\d+t\)\]/);
+    assert.match(text, /Global MCP servers: 3 enabled, 1 disabled/);
+    assert.match(text, /Unused enabled MCP servers \(0 calls in window\): idle-mcp \(tip: agy mcp disable <name>\)/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

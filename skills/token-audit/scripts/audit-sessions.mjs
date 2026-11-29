@@ -80,7 +80,60 @@ export function classifyCmd(cmd) {
   return "other";
 }
 
-function scanSkillNames(dir, sourceLabel, byName) {
+function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function readJsonFileSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(stripBom(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+function parseSkillFrontmatter(text, fallbackName) {
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(stripBom(text));
+  if (!fmMatch) {
+    return { name: fallbackName, description: "", disableModelInvocation: false };
+  }
+  const fm = fmMatch[1];
+  const nm = /^name:\s*(.+)$/m.exec(fm);
+  const name =
+    nm?.[1]
+      ?.trim()
+      .replace(/^["']|["']$/g, "")
+      .trim() || fallbackName;
+  const disableModelInvocation = /^disable-model-invocation:\s*["']?true["']?\s*$/im.test(fm);
+
+  let description = "";
+  const lines = fm.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const dm = /^description:\s*(.*)$/.exec(lines[i]);
+    if (!dm) continue;
+    const val = dm[1].trim();
+    if (val === "" || /^[>|](?:[+-]|\d)*$/.test(val)) {
+      const parts = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^\s+/.test(lines[j]) || lines[j].trim() === "") {
+          const trimmed = lines[j].trim();
+          if (trimmed) parts.push(trimmed);
+        } else {
+          break;
+        }
+      }
+      description = parts.join(" ").trim();
+    } else {
+      description = val.replace(/^["']|["']$/g, "").trim();
+    }
+    break;
+  }
+
+  return { name, description, disableModelInvocation };
+}
+
+function scanSkillDir(dir, sourceLabel, group, state) {
   if (!fs.existsSync(dir)) return;
   let entries;
   try {
@@ -91,44 +144,134 @@ function scanSkillNames(dir, sourceLabel, byName) {
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const sm = path.join(dir, entry.name, "SKILL.md");
-    if (!fs.existsSync(sm)) continue;
-    let name = entry.name;
     try {
-      const head = fs.readFileSync(sm, "utf8").slice(0, 2048);
-      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
-      const nm = fm ? /^name:\s*(.+)$/m.exec(fm[1]) : null;
-      if (nm?.[1])
-        name = nm[1]
-          .trim()
-          .replace(/^["']|["']$/g, "")
-          .trim();
+      if (!fs.statSync(sm).isFile()) continue;
+    } catch {
+      continue;
+    }
+    let resolved = sm;
+    try {
+      resolved = fs.realpathSync(sm);
+    } catch {
+      // keep raw path if realpath fails
+    }
+    if (state.seenPaths.has(resolved)) continue;
+    state.seenPaths.add(resolved);
+
+    let parsed = { name: entry.name, description: "", disableModelInvocation: false };
+    try {
+      parsed = parseSkillFrontmatter(fs.readFileSync(sm, "utf8").slice(0, 4096), entry.name);
     } catch {
       // fall back to directory name
     }
-    const list = byName.get(name) || [];
-    if (!list.includes(sourceLabel)) list.push(sourceLabel);
-    byName.set(name, list);
+
+    if (group !== "builtin") {
+      const list = state.byName.get(parsed.name) || [];
+      if (!list.includes(sourceLabel)) list.push(sourceLabel);
+      state.byName.set(parsed.name, list);
+    }
+
+    if (parsed.disableModelInvocation) {
+      state.manualOnlyCount += 1;
+      continue;
+    }
+
+    const promptChars = `- ${parsed.name} (${sm}): ${parsed.description}`.length;
+    state.activeCount += 1;
+    state.totalPromptChars += promptChars;
+    state.bySource[group] = (state.bySource[group] || 0) + 1;
+    if (group === "user") {
+      state.activeUserSkills.push({ name: parsed.name, dirName: entry.name, promptChars });
+    }
   }
 }
 
-export function findDuplicateSkills({ homeDir = os.homedir() } = {}) {
-  const byName = new Map();
-  scanSkillNames(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", byName);
+function isPluginDisabled(pluginDir, pluginName, pluginsConfig) {
+  const cfgEntry = pluginsConfig?.[pluginName];
+  if (cfgEntry && typeof cfgEntry === "object" && typeof cfgEntry.enabled === "boolean") {
+    return !cfgEntry.enabled;
+  }
+  const manifest = readJsonFileSafe(path.join(pluginDir, "plugin.json"));
+  return manifest?.disabled === true;
+}
+
+export function scanSkillInventory({ homeDir = os.homedir(), includeBuiltin = true } = {}) {
+  const state = {
+    seenPaths: new Set(),
+    byName: new Map(),
+    activeCount: 0,
+    manualOnlyCount: 0,
+    totalPromptChars: 0,
+    bySource: { user: 0, plugins: 0, builtin: 0 },
+    activeUserSkills: [],
+  };
+
+  scanSkillDir(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", "user", state);
+  scanSkillDir(path.join(homeDir, ".gemini", "config", "skills"), "~/.gemini/config/skills", "user", state);
+  scanSkillDir(path.join(homeDir, ".gemini", "skills"), "~/.gemini/skills", "user", state);
+
+  const globalCfg = readJsonFileSafe(path.join(homeDir, ".gemini", "config", "config.json"));
+  const pluginsConfig =
+    globalCfg?.plugins && typeof globalCfg.plugins === "object" && !Array.isArray(globalCfg.plugins)
+      ? globalCfg.plugins
+      : null;
+
   const pluginsRoot = path.join(homeDir, ".gemini", "config", "plugins");
   if (fs.existsSync(pluginsRoot)) {
     try {
       for (const p of fs.readdirSync(pluginsRoot, { withFileTypes: true })) {
         if (!p.isDirectory() && !p.isSymbolicLink()) continue;
-        scanSkillNames(path.join(pluginsRoot, p.name, "skills"), `plugin:${p.name}`, byName);
+        const pluginDir = path.join(pluginsRoot, p.name);
+        if (isPluginDisabled(pluginDir, p.name, pluginsConfig)) continue;
+        scanSkillDir(path.join(pluginDir, "skills"), `plugin:${p.name}`, "plugins", state);
       }
     } catch {
       // ignore unreadable plugin dir
     }
   }
-  return [...byName.entries()]
+
+  if (includeBuiltin) {
+    scanSkillDir(path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills"), "builtin", "builtin", state);
+  }
+
+  const duplicates = [...state.byName.entries()]
     .filter(([, sources]) => sources.length > 1)
     .map(([name, sources]) => ({ name, sources }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  return {
+    activeCount: state.activeCount,
+    manualOnlyCount: state.manualOnlyCount,
+    totalPromptChars: state.totalPromptChars,
+    estTokens: Math.round(state.totalPromptChars / 3.8),
+    bySource: state.bySource,
+    activeUserSkills: state.activeUserSkills,
+    duplicates,
+  };
+}
+
+export function findDuplicateSkills({ homeDir = os.homedir() } = {}) {
+  return scanSkillInventory({ homeDir, includeBuiltin: false }).duplicates;
+}
+
+export function scanMcpConfig({ homeDir = os.homedir(), mcpConfigPath = null } = {}) {
+  const cfgPath = mcpConfigPath || path.join(homeDir, ".gemini", "config", "mcp_config.json");
+  const parsed = readJsonFileSafe(cfgPath);
+  const servers = parsed?.mcpServers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return null;
+  const enabled = [];
+  const disabled = [];
+  for (const [name, cfg] of Object.entries(servers)) {
+    if (cfg && typeof cfg === "object" && cfg.disabled === true) {
+      disabled.push(name);
+    } else {
+      enabled.push(name);
+    }
+  }
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  enabled.sort(cmp);
+  disabled.sort(cmp);
+  return { enabled, disabled };
 }
 
 function inc(map, key, by = 1) {
@@ -237,6 +380,7 @@ export function auditTranscriptFiles(transcriptEntries) {
   let readSmall = 0;
   let highCtxImageReads = 0;
   const readPerFile = new Map();
+  const skillReads = new Map();
 
   let cmdTotal = 0;
   let cmdNonzero = 0;
@@ -244,6 +388,7 @@ export function auditTranscriptFiles(transcriptEntries) {
   let justGateFail = 0;
   let grepCmds = 0;
   let cbmCalls = 0;
+  const mcpServerCalls = new Map();
 
   let manageStatusPolls = 0;
   let manageStatusStandaloneTurns = 0;
@@ -368,18 +513,24 @@ export function auditTranscriptFiles(transcriptEntries) {
           const name = tc.name || "";
           const targs = parseArgsObj(tc.args);
           let kind = name;
-          if (name === "read_file") {
-            readTotal += 1;
-            const filePath = String(targs.Path || "");
-            inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
-            const ext = path.extname(filePath).toLowerCase();
-            if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
-              highCtxImageReads += 1;
+          if (name === "read_file" || name === "view_file") {
+            const filePath = String(targs.Path || targs.AbsolutePath || "");
+            const skillMatch = /[/\\]skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i.exec(filePath);
+            if (skillMatch?.[1]) {
+              inc(skillReads, skillMatch[1].toLowerCase());
             }
-            const s = targs.StartLine;
-            const e = targs.EndLine;
-            if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
-              readSmall += 1;
+            if (name === "read_file") {
+              readTotal += 1;
+              inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
+              const ext = path.extname(filePath).toLowerCase();
+              if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
+                highCtxImageReads += 1;
+              }
+              const s = targs.StartLine;
+              const e = targs.EndLine;
+              if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
+                readSmall += 1;
+              }
             }
           } else if (name === "run_command") {
             cmdTotal += 1;
@@ -400,10 +551,14 @@ export function auditTranscriptFiles(transcriptEntries) {
               inc(subagentCustomCalls, subType || "<empty>");
             }
             inc(subagentRequestedModels, String(targs.Model || "inherit").trim() || "inherit");
-          } else if (name === "call_mcp_tool" && targs.ServerName === "codebase-memory-mcp") {
-            cbmCalls += 1;
-            if (targs.ToolName === "index_repository" && targs.Arguments?.status === true) {
-              mcpIndexStatusPolls += 1;
+          } else if (name === "call_mcp_tool" || name === "list_resources" || name === "read_resource") {
+            const srv = String(targs.ServerName || "").trim();
+            if (srv) inc(mcpServerCalls, srv);
+            if (name === "call_mcp_tool" && srv === "codebase-memory-mcp") {
+              cbmCalls += 1;
+              if (targs.ToolName === "index_repository" && targs.Arguments?.status === true) {
+                mcpIndexStatusPolls += 1;
+              }
             }
           }
           pending.push([name, kind]);
@@ -499,12 +654,14 @@ export function auditTranscriptFiles(transcriptEntries) {
     readSmall,
     highCtxImageReads,
     readPerFile,
+    skillReads,
     cmdTotal,
     cmdNonzero,
     justGateTotal,
     justGateFail,
     grepCmds,
     cbmCalls,
+    mcpServerCalls,
     manageStatusPolls,
     manageStatusStandaloneTurns,
     scheduleStandaloneTurns,
@@ -655,19 +812,64 @@ export function formatReport(r, opts = {}) {
       .join(", ");
     lines.push(`  - By command kind: ${ov}`);
   }
-  if (Array.isArray(opts.duplicateSkills)) {
-    if (opts.duplicateSkills.length === 0) {
+  const dupSkills = Array.isArray(opts.duplicateSkills)
+    ? opts.duplicateSkills
+    : Array.isArray(opts.skillInventory?.duplicates)
+      ? opts.skillInventory.duplicates
+      : null;
+  if (Array.isArray(dupSkills)) {
+    if (dupSkills.length === 0) {
       lines.push("- Duplicate skills (user vs plugins): 0");
     } else {
-      const list = opts.duplicateSkills.map((d) => `${d.name} (${d.sources.join(" + ")})`).join(", ");
-      lines.push(`- Duplicate skills (user vs plugins): ${opts.duplicateSkills.length} [${list}]`);
+      const list = dupSkills.map((d) => `${d.name} (${d.sources.join(" + ")})`).join(", ");
+      lines.push(`- Duplicate skills (user vs plugins): ${dupSkills.length} [${list}]`);
+    }
+  }
+  if (opts.skillInventory) {
+    const inv = opts.skillInventory;
+    lines.push(
+      `- Turn-1 skill footprint: ${inv.activeCount} active (~${fmt(inv.estTokens)} tok; ` +
+        `user=${inv.bySource.user}, plugins=${inv.bySource.plugins}, builtin=${inv.bySource.builtin}), ` +
+        `${inv.manualOnlyCount} manual-only`,
+    );
+    const unusedUser = inv.activeUserSkills
+      .filter(
+        (s) =>
+          (r.skillReads?.get(s.dirName.toLowerCase()) || 0) === 0 &&
+          (r.skillReads?.get(s.name.toLowerCase()) || 0) === 0,
+      )
+      .sort((a, b) => b.promptChars - a.promptChars || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    if (inv.activeUserSkills.length > 0 && unusedUser.length > 0) {
+      const topUnused = unusedUser.slice(0, 5).map((s) => `${s.name}(~${Math.round(s.promptChars / 3.8)}t)`);
+      const suffix = unusedUser.length > 5 ? ", ..." : "";
+      lines.push(
+        `  - Unused active user skills (0 reads in window): ${unusedUser.length}/${inv.activeUserSkills.length} ` +
+          `[${topUnused.join(", ")}${suffix}] (tip: set disable-model-invocation: true to keep /skill-name at 0 Turn-1 tokens)`,
+      );
+    }
+  }
+  if (opts.mcpConfig) {
+    const mcp = opts.mcpConfig;
+    lines.push(`- Global MCP servers: ${mcp.enabled.length} enabled, ${mcp.disabled.length} disabled`);
+    const unusedMcp = mcp.enabled.filter((srv) => (r.mcpServerCalls?.get(srv) || 0) === 0);
+    if (unusedMcp.length > 0) {
+      lines.push(
+        `  - Unused enabled MCP servers (0 calls in window): ${unusedMcp.join(", ")} (tip: agy mcp disable <name>)`,
+      );
     }
   }
   return lines.join("\n");
 }
 
 function parseCliArgs(argv) {
-  const opts = { brainDir: null, surface: "all", sessions: 10, conversation: null, checkSkills: true };
+  const opts = {
+    brainDir: null,
+    surface: "all",
+    sessions: 10,
+    conversation: null,
+    checkSkills: true,
+    checkMcp: true,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--brain-dir" && i + 1 < argv.length) {
@@ -680,6 +882,8 @@ function parseCliArgs(argv) {
       opts.conversation = argv[++i];
     } else if (a === "--no-skill-check") {
       opts.checkSkills = false;
+    } else if (a === "--no-mcp-check") {
+      opts.checkMcp = false;
     }
   }
   return opts;
@@ -694,7 +898,8 @@ if (isMain) {
     process.exitCode = 1;
   } else {
     const report = auditTranscriptFiles(transcripts);
-    const duplicateSkills = opts.checkSkills ? findDuplicateSkills() : null;
-    process.stdout.write(`${formatReport(report, { duplicateSkills })}\n`);
+    const skillInventory = opts.checkSkills ? scanSkillInventory() : null;
+    const mcpConfig = opts.checkMcp ? scanMcpConfig() : null;
+    process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
   }
 }
