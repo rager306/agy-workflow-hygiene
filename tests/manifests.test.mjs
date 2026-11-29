@@ -16,7 +16,11 @@ test("plugin.json and hooks.json are valid and contain zero custom agents or /ro
   assert.equal(fs.existsSync(path.join(ROOT, "agents")), false, "Must ship zero custom agents (R8 4x quota guard)");
 
   const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, "hooks.json"), "utf8"));
-  assert.ok(hooks["workflow-hygiene-lifecycle"]);
+  const group = hooks["workflow-hygiene-lifecycle"];
+  assert.ok(group);
+  assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
+  assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
+  assert.ok(Array.isArray(group.Stop) && group.Stop.length === 1);
   const serializedHooks = JSON.stringify(hooks);
   assert.equal(serializedHooks.includes("$PLUGIN_ROOT"), false);
   assert.equal(serializedHooks.includes("${PLUGIN_ROOT}"), false);

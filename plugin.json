@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "workflow-hygiene",
   "displayName": "Workflow Hygiene",
-  "version": "2.0.0",
-  "description": "Token-efficiency and 1x quota-protection rules (R1-R8), cross-platform post-compaction git ledger, Herdr clean-boundary auto-compact hook, and multi-surface transcript auditor.",
+  "version": "2.1.0",
+  "description": "Token-efficiency and 1x quota-protection rules (R1-R8), fast SessionStart workspace snapshot, cross-platform post-compaction git ledger, Herdr clean-boundary auto-compact hook, and multi-surface transcript auditor.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Audit my last 10 Antigravity sessions for token waste and 4x custom-agent quota leaks",

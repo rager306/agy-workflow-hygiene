@@ -37,6 +37,6 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - Premature full-gate failures: check `just gate` failure rate vs fast scoped inner checks.
    - `edit_file` target mismatches: target `< 2%` (watch for stale post-format edits).
    - `codebase-memory-mcp` adoption vs shell `grep`/`rg` (including in review/research subagents).
-   - 4× custom-agent quota exposure (R8): target `define_subagent == 0` and `custom invoke_subagent == 0` (only built-in `self`, `research`, `image-generator` stay at 1× quota).
+   - 4× custom-agent quota exposure & multimodal cache hygiene (R8): target `define_subagent == 0`, `custom invoke_subagent == 0` (only built-in `self`, `research`, `image-generator` stay at 1× quota), `high_ctx(>150K)_images == 0`, and high Prompt Cache Hit Rate (`>= 90%`).
 
 3. Report concrete numbers and only propose new rules if a recurring waste class is not already covered by `rules/AGENTS.md` (R1–R8).

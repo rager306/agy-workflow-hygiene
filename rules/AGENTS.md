@@ -15,10 +15,12 @@ Always-on execution discipline derived from Antigravity transcript audits. Appli
   - During iterative edits and before code review, run fast crate-/package-scoped checks (typecheck, targeted unit tests, read-only format checks like `cargo fmt --all -- --check` or `prettier --check`).
   - Run mutating formatters and full-workspace CI gates once at commit/milestone boundaries, not before review-fix rounds that will edit the same files again.
 - **R4 — Coarse reads and post-format re-reads:**
-  - Built-in `read_file` is fast and locally allowlisted; read whole files (up to 800 lines) or 300–600 line spans rather than repeated 50–150 line slices of the same file.
+  - Built-in `read_file` is locally allowlisted (`~7ms`, zero remote safety check, up to 800 lines / 46 KiB); read whole files or 300–600 line spans rather than repeated 50–150 line slices of the same file.
+  - Read the injected `[Workspace Snapshot]` at session start before running exploratory `ls` or `git status`.
   - Whenever an auto-formatter mutates a file, re-read the target region once before calling `edit_file` (never edit from stale pre-format memory).
 - **R5 — Zero single-tool exploratory turns:**
-  - Batch all independent `read_file`, search, MCP, and `edit_file` calls in one turn. Chain dependent shell steps (`&&`) and independent read-only checks (`;`) in one command. Do not spend an entire turn on one lone directory listing, grep, `git status`, PR check, or narrow file slice.
+  - Batch all independent `read_file`, search, MCP, and `edit_file` calls in one turn. Chain dependent shell steps (`&&`) and independent read-only checks (`;`) in one command because each `run_command` and `edit_file` pays a serial remote safety check (`~1.6s`) and background quota overhead. Do not spend an entire turn on one lone directory listing, grep, `git status`, PR check, or narrow file slice.
+  - For short `<=10s` shell commands, set `WaitMsBeforeAsync` to `5000–10000` (`10000` on Windows) so they finish synchronously instead of backgrounding.
 - **R6 — Code graph first and subagent hygiene:**
   - When a repository is indexed in `codebase-memory-mcp` or a structural graph tool, prefer symbol outlines, snippets, graph search, and call-path traces over blind text greps; reserve `rg`/text search for config files, YAML, docs, and literal strings.
   - When invoking `invoke_subagent` (for reviews or research), pass the active graph project name (when indexed), the exact target file list, and an explicit instruction to batch-read target files whole in turn 1 rather than issuing fragmented reads or shell greps.
@@ -30,6 +32,7 @@ Always-on execution discipline derived from Antigravity transcript audits. Appli
 - **R8 — Default-agent 1× quota guard, subagent fan-out, and cache warmth:**
   - Never run routine sessions under a custom agent (`agy --agent <name>`), never ship custom `.agents/agents/*` or plugin `agents/*.md` for general workflows, and do not call `define_subagent` when built-in `self` or `research` suffices: on `agy >= 1.5.17`, custom agents and their subagents intentionally draw **4× Gemini quota**, whereas the default agent + `rules/` + `skills/` + built-in `self`/`research` stay at **1×**.
   - For multi-perspective reviews and scouts (`ce-code-review`, `ce-doc-review`, research), seed built-in `self` or `research` via `invoke_subagent` with the role brief inline; prefer 2–3 combined lenses over 6–8 narrow leaves on small/medium diffs, and use `Model: "flash"` for mechanical scouting/extraction.
+  - **Multimodal image guard (`>150K` TTFT cliff):** In `>150K`-token sessions or bulk screenshot/OCR reviews, do not read `.png`/`.jpg`/`.webp` directly into the main thread (it invalidates prompt cache and triggers 40–97s TTFT spikes); delegate image inspection to a read-only `research` subagent returning text-only findings.
   - Avoid unnecessary `>60s` idle stalls mid-turn (prompt-cache TTL decay spikes uncached input) and watch `/usage` weekly pools (`GEMINI MODELS` vs `CLAUDE AND GPT MODELS`), lowering `/effort` for routine steps when quota is tight.
 
 > Tip: Add host-specific overrides in `rules/AGENTS.local.md` (with `trigger: always_on` frontmatter; gitignored, preserved across updates).

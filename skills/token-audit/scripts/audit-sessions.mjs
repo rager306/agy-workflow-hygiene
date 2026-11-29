@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { discoverBrainDirs } from "../../../scripts/host-compat.mjs";
 
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 
 function unwrapArg(val) {
   if (typeof val === "string") {
@@ -116,6 +118,7 @@ export function auditTranscriptFiles(transcriptEntries) {
 
   let readTotal = 0;
   let readSmall = 0;
+  let highCtxImageReads = 0;
   const readPerFile = new Map();
 
   let cmdTotal = 0;
@@ -204,6 +207,10 @@ export function auditTranscriptFiles(transcriptEntries) {
             readTotal += 1;
             const filePath = String(targs.Path || "");
             inc(readPerFile, `${path.basename(filePath)}(${convId.slice(0, 8)})`);
+            const ext = path.extname(filePath).toLowerCase();
+            if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
+              highCtxImageReads += 1;
+            }
             const s = targs.StartLine;
             const e = targs.EndLine;
             if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
@@ -311,6 +318,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     checkpoints,
     readTotal,
     readSmall,
+    highCtxImageReads,
     readPerFile,
     cmdTotal,
     cmdNonzero,
@@ -339,8 +347,12 @@ export function formatReport(r) {
   const lines = [];
   lines.push(`# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns)`);
   lines.push(`- Sessions scanned: ${r.sessionsLabels.join(", ")}`);
+  const totalInput = r.uncachedIn + r.cacheRead;
+  const cacheHitPct = totalInput > 0 ? ((100 * r.cacheRead) / totalInput).toFixed(1) : "0.0";
+  const billableEq = Math.round(r.uncachedIn + r.cacheRead * 0.1 + r.outTok * 5);
   lines.push(
-    `- Tokens: uncached_in=${fmt(r.uncachedIn)} | cache_read=${fmt(r.cacheRead)} | output=${fmt(r.outTok)}`,
+    `- Tokens: uncached_in=${fmt(r.uncachedIn)} | cache_read=${fmt(r.cacheRead)} (${cacheHitPct}% cache hit) | ` +
+      `output=${fmt(r.outTok)} | est. billable_eq(1:0.1:5)=${fmt(billableEq)}`,
   );
 
   if (r.totalTurns > 0) {
@@ -382,7 +394,9 @@ export function formatReport(r) {
     );
   }
 
-  lines.push(`- read_file: total=${r.readTotal}, small(<=150L)=${r.readSmall}`);
+  lines.push(
+    `- read_file: total=${r.readTotal}, small(<=150L)=${r.readSmall}, high_ctx(>150K)_images=${r.highCtxImageReads}`,
+  );
   if (r.readPerFile.size > 0) {
     lines.push(
       `  - Hottest repeated files: ${topEntries(r.readPerFile, 5).map(([k, v]) => `${k}:${v}x`).join(", ")}`,

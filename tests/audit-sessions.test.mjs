@@ -42,10 +42,13 @@ test("findTranscripts discovers CLI and IDE surfaces and audits R8 custom-agent 
       JSON.stringify({
         type: "PLANNER_RESPONSE",
         step_index: 3,
-        input_tokens: 500,
-        cache_read_tokens: 20000,
+        input_tokens: 10000,
+        cache_read_tokens: 160000,
         output_tokens: 100,
-        tool_calls: [{ name: "define_subagent", args: { Name: JSON.stringify("my-custom") } }],
+        tool_calls: [
+          { name: "define_subagent", args: { Name: JSON.stringify("my-custom") } },
+          { name: "read_file", args: { Path: JSON.stringify("/workspace/ui/screen.png") } },
+        ],
       }),
     ].join("\n") + "\n";
 
@@ -76,9 +79,13 @@ test("findTranscripts discovers CLI and IDE surfaces and audits R8 custom-agent 
     assert.equal(report.subagentBuiltinCalls, 1);
     assert.equal(report.subagentCustomCalls.get("custom-reviewer"), 1);
     assert.equal(report.defineSubagentCalls, 1);
+    assert.equal(report.highCtxImageReads, 1);
 
     const text = formatReport(report);
     assert.match(text, /builtin\(1x\)=1, custom\(4x-risk\)=1, define_subagent=1 \[custom-reviewer=1\]/);
+    assert.match(text, /% cache hit/);
+    assert.match(text, /est\. billable_eq\(1:0\.1:5\)=/);
+    assert.match(text, /high_ctx\(>150K\)_images=1/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -675,8 +675,9 @@ function readStdinPayload() {
   return data && typeof data === "object" ? data : {};
 }
 
-function main() {
-  const [mode, ...rest] = process.argv.slice(2);
+export function runCli(modeArg, restArgs = []) {
+  const mode = modeArg || process.argv[2];
+  const rest = modeArg ? restArgs : process.argv.slice(3);
   const { stateDir } = resolveDataDirs(process.env);
   try {
     if (mode === "dispatch") {
@@ -704,5 +705,5 @@ function main() {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = main();
+  process.exitCode = runCli();
 }
