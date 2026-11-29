@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { isWslUncPath } from "./host-compat.mjs";
 
 export const MAX_SNAPSHOT_BYTES = 1536;
-export const SCAN_BUDGET_MS = 250;
+export const SCAN_BUDGET_MS = process.platform === "win32" ? 600 : 250;
 export const GIT_TIMEOUT_MS = 900;
 
 const SKIP_DIR_NAMES = new Set([
@@ -111,7 +111,11 @@ function collectGitSummary(cwd) {
   }
 }
 
-function collectTree(cwd, deadlineMs) {
+function cmpName(a, b) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+function collectTree(cwd, budgetMs) {
   const lines = [];
   let topEntries;
   try {
@@ -122,13 +126,14 @@ function collectTree(cwd, deadlineMs) {
 
   topEntries.sort((a, b) => {
     if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-    return a.name.localeCompare(b.name);
+    return cmpName(a, b);
   });
 
+  const deadlineMs = Date.now() + budgetMs;
   const maxTop = 24;
   let shownTop = 0;
   for (const entry of topEntries) {
-    if (Date.now() > deadlineMs) {
+    if (shownTop > 0 && Date.now() > deadlineMs) {
       lines.push("... (scan budget reached)");
       break;
     }
@@ -146,7 +151,7 @@ function collectTree(cwd, deadlineMs) {
         children = fs
           .readdirSync(subPath, { withFileTypes: true })
           .filter((c) => !SKIP_DIR_NAMES.has(c.name))
-          .sort((a, b) => a.name.localeCompare(b.name));
+          .sort(cmpName);
       } catch {
         // ignore unreadable dir
       }
@@ -228,8 +233,7 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   }
 
   const git = collectGitSummary(cwd);
-  const deadline = Date.now() + budgetMs;
-  const tree = collectTree(cwd, deadline);
+  const tree = collectTree(cwd, budgetMs);
   const entrypoints = collectEntrypoints(cwd);
 
   const parts = [`[Workspace Snapshot] root: ${path.basename(path.resolve(cwd))}`];
