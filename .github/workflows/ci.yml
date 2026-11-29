@@ -16,5 +16,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: biomejs/setup-biome@v2
+        with:
+          version: "2.6.8"
+      - name: Lint and format check (Biome)
+        run: biome ci --error-on-warnings .
       - name: Run unit tests
         run: node --test tests/*.test.mjs

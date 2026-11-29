@@ -23,8 +23,17 @@ test("plugin.json and hooks.json are valid and contain zero custom agents or /ro
   assert.ok(Array.isArray(group.Stop) && group.Stop.length === 1);
   const serializedHooks = JSON.stringify(hooks);
   assert.equal(serializedHooks.includes("$PLUGIN_ROOT"), false);
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal check for disallowed hook placeholder
   assert.equal(serializedHooks.includes("${PLUGIN_ROOT}"), false);
   assert.equal(serializedHooks.includes("python3"), false);
+
+  const biome = JSON.parse(fs.readFileSync(path.join(ROOT, "biome.json"), "utf8"));
+  assert.ok(Array.isArray(biome.files?.includes));
+  assert.equal(
+    biome.files.includes.some((pattern) => pattern.endsWith(".md")),
+    false,
+    "Biome must not format SKILL.md or Markdown files",
+  );
 
   const rules = fs.readFileSync(path.join(ROOT, "rules", "AGENTS.md"), "utf8");
   assert.equal(rules.includes("/root/"), false, "Rules must not hardcode root home path"); // leak-check-ignore

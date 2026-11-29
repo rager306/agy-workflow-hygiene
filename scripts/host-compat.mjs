@@ -9,8 +9,12 @@ import path from "node:path";
  */
 export function detectSurface(opts = {}) {
   const env = opts.env ?? process.env;
-  const tp = String(opts.transcriptPath ?? "").replace(/\\/g, "/").toLowerCase();
-  const appData = String(env.ANTIGRAVITY_APP_DATA_DIR ?? "").replace(/\\/g, "/").toLowerCase();
+  const tp = String(opts.transcriptPath ?? "")
+    .replace(/\\/g, "/")
+    .toLowerCase();
+  const appData = String(env.ANTIGRAVITY_APP_DATA_DIR ?? "")
+    .replace(/\\/g, "/")
+    .toLowerCase();
   const lsVer = String(env.ANTIGRAVITY_LS_VERSION ?? "").toLowerCase();
 
   for (const probe of [tp, appData]) {
@@ -68,6 +72,35 @@ export function isWslUncPath(cwd) {
   if (!cwd) return false;
   const norm = cwd.replace(/\//g, "\\").toLowerCase();
   return norm.startsWith("\\\\wsl$\\") || norm.startsWith("\\\\wsl.localhost\\");
+}
+
+/**
+ * Detect whether a transcript.jsonl belongs to a spawned subagent conversation.
+ * @param {string} transcriptPath
+ * @returns {boolean}
+ */
+export function isSubagentTranscript(transcriptPath) {
+  if (!transcriptPath) return false;
+  try {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.alloc(65536);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return false;
+      const chunk = buf.subarray(0, bytesRead).toString("utf8");
+      const firstLine = (chunk.split(/\r?\n/, 1)[0] || "").trim();
+      if (!firstLine) return false;
+      const ev = JSON.parse(firstLine);
+      if (ev?.type === "SYSTEM_MESSAGE" && ev?.source === "SYSTEM") {
+        return String(ev.content ?? "").includes("not actually sent by the user");
+      }
+      return false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -217,7 +217,12 @@ function truncateUtf8(str, maxBytes) {
   if (buf.length <= maxBytes) return str;
   const suffix = "\n... (truncated)";
   const limit = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
-  return buf.subarray(0, limit).toString("utf8").replace(/\uFFFD+$/, "") + suffix;
+  return (
+    buf
+      .subarray(0, limit)
+      .toString("utf8")
+      .replace(/\uFFFD+$/, "") + suffix
+  );
 }
 
 export function buildWorkspaceSnapshot(cwd, opts = {}) {

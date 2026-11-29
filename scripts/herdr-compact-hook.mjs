@@ -19,7 +19,9 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isWslUncPath, resolveDataDirs } from "./host-compat.mjs";
+import { isSubagentTranscript, isWslUncPath, resolveDataDirs } from "./host-compat.mjs";
+
+export { isSubagentTranscript };
 
 export const DEFAULT_THRESHOLD_STR = "360K";
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
@@ -133,34 +135,14 @@ export function isSubagentPayload(payload) {
   return false;
 }
 
-export function isSubagentTranscript(transcriptPath) {
-  try {
-    const fd = fs.openSync(transcriptPath, "r");
-    try {
-      const buf = Buffer.alloc(65536);
-      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-      if (bytesRead <= 0) return false;
-      const chunk = buf.subarray(0, bytesRead).toString("utf8");
-      const firstLine = (chunk.split(/\r?\n/, 1)[0] || "").trim();
-      if (!firstLine) return false;
-      const ev = JSON.parse(firstLine);
-      if (ev?.type === "SYSTEM_MESSAGE" && ev?.source === "SYSTEM") {
-        return String(ev.content ?? "").includes("not actually sent by the user");
-      }
-      return false;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-export function scanLinesForMetrics(lines) {
-  let lastCkptStep = -1;
-  let lastUserStep = -1;
-  let lastUserText = "";
-  const plannerEvents = [];
+export function scanLinesForMetrics(lines, seed = null) {
+  let lastCkptStep = typeof seed?.last_checkpoint_step === "number" ? seed.last_checkpoint_step : -1;
+  let lastUserStep = typeof seed?.last_user_step === "number" ? seed.last_user_step : -1;
+  let lastUserText = typeof seed?.last_user_text === "string" ? seed.last_user_text : "";
+  let activeTokens = typeof seed?.active_tokens === "number" ? seed.active_tokens : 0;
+  let turnsSinceCkpt =
+    typeof seed?.planner_turns_since_checkpoint === "number" ? seed.planner_turns_since_checkpoint : 0;
+  let sawAny = Boolean(seed?.saw_any);
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -175,33 +157,60 @@ export function scanLinesForMetrics(lines) {
     const stepIdx = typeof ev.step_index === "number" ? ev.step_index : -1;
 
     if (ev.type === "CHECKPOINT") {
-      if (stepIdx >= lastCkptStep) lastCkptStep = stepIdx;
+      if (stepIdx >= lastCkptStep) {
+        lastCkptStep = stepIdx;
+        activeTokens = 0;
+        turnsSinceCkpt = 0;
+      }
+      sawAny = true;
     } else if (ev.type === "USER_INPUT") {
       if (stepIdx >= lastUserStep) {
         lastUserStep = stepIdx;
         lastUserText = String(ev.content ?? "");
       }
+      sawAny = true;
     } else if (ev.type === "PLANNER_RESPONSE") {
       const inp = Number(ev.input_tokens || 0);
       const cr = Number(ev.cache_read_tokens || 0);
-      plannerEvents.push([stepIdx, inp + cr]);
+      if (stepIdx > lastCkptStep || (stepIdx === -1 && lastCkptStep === -1)) {
+        activeTokens = inp + cr;
+        turnsSinceCkpt += 1;
+      }
+      sawAny = true;
     }
   }
-
-  const afterCkpt = plannerEvents.filter(([s]) => s > lastCkptStep).map(([, tok]) => tok);
-  const activeTokens = afterCkpt.length > 0 ? afterCkpt[afterCkpt.length - 1] : 0;
 
   return {
     last_checkpoint_step: lastCkptStep,
     last_user_step: lastUserStep,
     last_user_text: lastUserText,
     active_tokens: activeTokens,
-    planner_turns_since_checkpoint: afterCkpt.length,
-    saw_any: plannerEvents.length > 0 || lastCkptStep >= 0 || lastUserStep >= 0,
+    planner_turns_since_checkpoint: turnsSinceCkpt,
+    saw_any: sawAny,
   };
 }
 
-export function readTranscriptMetrics(transcriptPath) {
+function isValidCursor(cursor, fileSize) {
+  return (
+    cursor &&
+    typeof cursor === "object" &&
+    typeof cursor.last_scanned_offset === "number" &&
+    Number.isInteger(cursor.last_scanned_offset) &&
+    cursor.last_scanned_offset >= 0 &&
+    cursor.last_scanned_offset <= fileSize &&
+    typeof cursor.last_checkpoint_step === "number" &&
+    Number.isFinite(cursor.last_checkpoint_step) &&
+    typeof cursor.last_user_step === "number" &&
+    Number.isFinite(cursor.last_user_step) &&
+    typeof cursor.last_user_text === "string" &&
+    typeof cursor.active_tokens === "number" &&
+    Number.isFinite(cursor.active_tokens) &&
+    typeof cursor.planner_turns_since_checkpoint === "number" &&
+    Number.isFinite(cursor.planner_turns_since_checkpoint)
+  );
+}
+
+export function readTranscriptMetrics(transcriptPath, prevCursor = null) {
   const empty = {
     last_checkpoint_step: -1,
     last_user_step: -1,
@@ -209,26 +218,54 @@ export function readTranscriptMetrics(transcriptPath) {
     active_tokens: 0,
     planner_turns_since_checkpoint: 0,
     saw_any: false,
+    next_cursor_state: null,
   };
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return empty;
   try {
     const stat = fs.statSync(transcriptPath);
     if (!stat.isFile()) return empty;
-    if (stat.size > TAIL_READ_BYTES) {
-      const fd = fs.openSync(transcriptPath, "r");
-      try {
-        const buf = Buffer.alloc(TAIL_READ_BYTES);
-        const bytesRead = fs.readSync(fd, buf, 0, TAIL_READ_BYTES, stat.size - TAIL_READ_BYTES);
-        const chunk = buf.subarray(0, bytesRead).toString("utf8");
-        const lines = chunk.split(/\r?\n/).slice(1);
-        const metrics = scanLinesForMetrics(lines);
-        if (metrics.saw_any) return metrics;
-      } finally {
-        fs.closeSync(fd);
-      }
+
+    const usePrev = isValidCursor(prevCursor, stat.size);
+    const scanStart = usePrev ? prevCursor.last_scanned_offset : 0;
+    const seed = usePrev ? prevCursor : null;
+
+    if (scanStart === stat.size) {
+      const base = scanLinesForMetrics([], seed);
+      return { ...base, next_cursor_state: { last_scanned_offset: scanStart, ...base } };
     }
-    const content = fs.readFileSync(transcriptPath, "utf8");
-    return scanLinesForMetrics(content.split(/\r?\n/));
+
+    const bytesToRead = stat.size - scanStart;
+    const fd = fs.openSync(transcriptPath, "r");
+    let buf;
+    let bytesRead = 0;
+    try {
+      buf = Buffer.alloc(bytesToRead);
+      while (bytesRead < bytesToRead) {
+        const n = fs.readSync(fd, buf, bytesRead, bytesToRead - bytesRead, scanStart + bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const slice = buf.subarray(0, bytesRead);
+    const lastNewlineIdx = slice.lastIndexOf(0x0a);
+    if (lastNewlineIdx === -1) {
+      const base = scanLinesForMetrics([], seed);
+      return { ...base, next_cursor_state: { last_scanned_offset: scanStart, ...base } };
+    }
+
+    const completeText = slice.subarray(0, lastNewlineIdx + 1).toString("utf8");
+    const newOffset = scanStart + lastNewlineIdx + 1;
+    const metrics = scanLinesForMetrics(completeText.split(/\r?\n/), seed);
+    return {
+      ...metrics,
+      next_cursor_state: {
+        last_scanned_offset: newOffset,
+        ...metrics,
+      },
+    };
   } catch {
     return empty;
   }
@@ -379,68 +416,105 @@ export function isPromptReadyAndEmpty(screenText) {
 }
 
 export function handlePreInvocation(payload, env = process.env) {
-  if (Number(payload?.invocationNum || 0) !== 0) return {};
   if (isSubagentPayload(payload)) return {};
-  if (isCompactInput(payload?.lastUserInput)) return {};
 
   const convId = String(payload?.conversationId || "").trim();
   const tpath = String(payload?.transcriptPath || "").trim();
   if (!convId || !tpath) return {};
   if (isSubagentTranscript(tpath)) return {};
 
+  const compactCmd = isCompactInput(payload?.lastUserInput);
   const { stateDir } = resolveDataDirs(env);
-  const metrics = readTranscriptMetrics(tpath);
   const state = loadConvState(stateDir, convId);
+  const hasPriorTracking = state.pre_invocation_seen === true || state.last_recovered_checkpoint_step != null;
+  const metrics = readTranscriptMetrics(tpath, state.transcript_cursor ?? null);
   const injectSteps = [];
   let stateDirty = false;
 
-  const lastCkpt = metrics.last_checkpoint_step;
-  if (
-    lastCkpt >= 0 &&
-    metrics.planner_turns_since_checkpoint === 0 &&
-    state.last_recovered_checkpoint_step !== lastCkpt
-  ) {
-    const cwd = String(payload?.cwd || "");
-    const ledger = collectGitLedger(cwd);
-    const ledgerPart = ledger ? ` Workspace \`${cwd}\`: ${ledger}.` : "";
-    const sysMsg =
-      "[Post-Compaction State Ledger] Pre-checkpoint raw file reads and command outputs " +
-      "were evicted by compaction. Re-read files before quoting exact lines or symbols." +
-      ledgerPart;
-    const userMd = ledger
-      ? `> **Post-Compaction Ledger:** \`${ledger}\``
-      : "> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines.";
-
-    injectSteps.push({
-      systemMessage: {
-        systemMessage: sysMsg,
-        metadata: { user_markdown: userMd },
-      },
-    });
-    state.last_recovered_checkpoint_step = lastCkpt;
+  if (!state.pre_invocation_seen) {
+    state.pre_invocation_seen = true;
     stateDirty = true;
+  }
+
+  if (
+    metrics.next_cursor_state &&
+    metrics.next_cursor_state.last_scanned_offset !== state.transcript_cursor?.last_scanned_offset
+  ) {
+    state.transcript_cursor = metrics.next_cursor_state;
+    stateDirty = true;
+  }
+
+  const lastCkpt = metrics.last_checkpoint_step;
+  const isNewCheckpoint = lastCkpt >= 0 && lastCkpt > (state.last_recovered_checkpoint_step ?? -1);
+  if (isNewCheckpoint && (!compactCmd || lastCkpt > metrics.last_user_step)) {
+    if (!hasPriorTracking && metrics.planner_turns_since_checkpoint > 0) {
+      state.last_recovered_checkpoint_step = lastCkpt;
+      stateDirty = true;
+    } else {
+      const cwd = String(payload?.cwd || "");
+      const ledger = collectGitLedger(cwd);
+      const ledgerPart = ledger ? ` Workspace \`${cwd}\`: ${ledger}.` : "";
+      const sysMsg =
+        "[Post-Compaction State Ledger] Pre-checkpoint raw file reads and command outputs " +
+        "were evicted by compaction. Re-read files before quoting exact lines or symbols." +
+        ledgerPart;
+      const userMd = ledger
+        ? `> **Post-Compaction Ledger:** \`${ledger}\``
+        : "> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines.";
+
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: sysMsg,
+          metadata: { user_markdown: userMd },
+        },
+      });
+      state.last_recovered_checkpoint_step = lastCkpt;
+      stateDirty = true;
+    }
   }
 
   const threshold = resolveThreshold(env);
   const activeTokens = metrics.active_tokens;
-  if (
-    threshold > 0 &&
-    env.HERDR_ENV === "1" &&
-    activeTokens >= Math.trunc(threshold * 0.85) &&
-    state.last_warned_checkpoint_step !== lastCkpt
-  ) {
-    const pct = Math.round((100 * activeTokens) / threshold);
-    const userMd =
-      `> **Context Guard:** \`${Math.trunc(activeTokens / 1000)}K / ${Math.trunc(threshold / 1000)}K\` (${pct}%) — ` +
-      "auto-`/compact` will run cleanly at the next idle turn boundary inside Herdr.";
-    injectSteps.push({
-      systemMessage: {
-        systemMessage: "",
-        metadata: { user_markdown: userMd },
-      },
-    });
-    state.last_warned_checkpoint_step = lastCkpt;
-    stateDirty = true;
+  if (!compactCmd && threshold > 0) {
+    const activeK = Math.trunc(activeTokens / 1000);
+    const threshK = Math.trunc(threshold / 1000);
+    if (activeTokens >= threshold && state.last_soft_yield_checkpoint_step !== lastCkpt) {
+      const isHerdr = env.HERDR_ENV === "1";
+      const sysMsg = isHerdr
+        ? `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
+          "Finish the current atomic step and end your turn cleanly so Herdr Stop auto-`/compact` runs before the 512K mid-turn compaction limit."
+        : `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
+          "Finish the current atomic step and suggest `/compact` or a handoff before hitting the 512K mid-turn compaction limit.";
+      const userMd = isHerdr
+        ? `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — finishing current atomic step before auto-\`/compact\`.`
+        : `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — consider \`/compact\` or handoff at this milestone.`;
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: sysMsg,
+          metadata: { user_markdown: userMd },
+        },
+      });
+      state.last_soft_yield_checkpoint_step = lastCkpt;
+      state.last_warned_checkpoint_step = lastCkpt;
+      stateDirty = true;
+    } else if (
+      env.HERDR_ENV === "1" &&
+      activeTokens >= Math.trunc(threshold * 0.85) &&
+      state.last_warned_checkpoint_step !== lastCkpt
+    ) {
+      const pct = Math.round((100 * activeTokens) / threshold);
+      const userMd =
+        `> **Context Guard:** \`${activeK}K / ${threshK}K\` (${pct}%) — ` +
+        "auto-`/compact` will run cleanly at the next idle turn boundary inside Herdr.";
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: "",
+          metadata: { user_markdown: userMd },
+        },
+      });
+      state.last_warned_checkpoint_step = lastCkpt;
+      stateDirty = true;
+    }
   }
 
   if (stateDirty) saveConvState(stateDir, convId, state);
@@ -461,13 +535,20 @@ export function handleStop(payload, env = process.env, opts = {}) {
   if (!convId || !tpath) return {};
   if (isSubagentTranscript(tpath)) return {};
 
-  const metrics = readTranscriptMetrics(tpath);
+  const { stateDir, requestDir } = resolveDataDirs(env);
+  const state = loadConvState(stateDir, convId);
+  const metrics = readTranscriptMetrics(tpath, state.transcript_cursor ?? null);
+  if (
+    metrics.next_cursor_state &&
+    metrics.next_cursor_state.last_scanned_offset !== state.transcript_cursor?.last_scanned_offset
+  ) {
+    state.transcript_cursor = metrics.next_cursor_state;
+    saveConvState(stateDir, convId, state);
+  }
   if (isCompactInput(metrics.last_user_text)) return {};
 
-  const { stateDir, requestDir } = resolveDataDirs(env);
   const nowSec = opts.nowSec ?? Date.now() / 1000;
   const explicitReq = consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec);
-  const state = loadConvState(stateDir, convId);
 
   let commandText;
   let reason;
@@ -483,11 +564,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
       (state.last_dispatch_user_step === metrics.last_user_step ||
         nowSec - Number(state.last_dispatch_ts || 0) < DISPATCH_COOLDOWN_SECONDS)
     ) {
-      logLine(
-        stateDir,
-        "hook.log",
-        `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`,
-      );
+      logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`);
       return {};
     }
     commandText = "/compact";
@@ -530,11 +607,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
     });
     child.unref();
   }
-  logLine(
-    stateDir,
-    "hook.log",
-    `stop conv=${convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${reason}`,
-  );
+  logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${reason}`);
   return {};
 }
 
@@ -641,21 +714,14 @@ function handleDispatch(argv, env = process.env) {
     return 0;
   }
 
-  const latest = readTranscriptMetrics(tpath);
+  const cachedState = loadConvState(stateDir, convId);
+  const latest = readTranscriptMetrics(tpath, cachedState.transcript_cursor ?? null);
   if (latest.last_checkpoint_step !== expectedCkpt) {
-    logLine(
-      stateDir,
-      "dispatch.log",
-      `abort conv=${convId.slice(0, 8)} pane=${paneId} checkpoint_already_advanced`,
-    );
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} checkpoint_already_advanced`);
     return 0;
   }
   if (latest.last_user_step !== expectedUserStep) {
-    logLine(
-      stateDir,
-      "dispatch.log",
-      `abort conv=${convId.slice(0, 8)} pane=${paneId} newer_user_turn_detected`,
-    );
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} newer_user_turn_detected`);
     return 0;
   }
 
@@ -689,9 +755,7 @@ export function runCli(modeArg, restArgs = []) {
     }
     const payload = readStdinPayload();
     const out =
-      mode === "pre-invocation"
-        ? handlePreInvocation(payload, process.env)
-        : handleStop(payload, process.env);
+      mode === "pre-invocation" ? handlePreInvocation(payload, process.env) : handleStop(payload, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
     return 0;
   } catch (err) {

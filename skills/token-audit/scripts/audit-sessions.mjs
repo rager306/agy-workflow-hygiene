@@ -8,13 +8,16 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverBrainDirs } from "../../../scripts/host-compat.mjs";
+import { discoverBrainDirs, isSubagentTranscript } from "../../../scripts/host-compat.mjs";
 
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
+const CACHE_DROP_MIN_PREV = 25_000;
+const CACHE_DROP_MIN_UNCACHED = 25_000;
 
 function unwrapArg(val) {
   if (typeof val === "string") {
@@ -36,8 +39,31 @@ function parseArgsObj(raw) {
   return out;
 }
 
+function stripCommandWrappers(raw) {
+  let s = String(raw || "").trim();
+  const patterns = [
+    /^set\s+-[a-zA-Z0-9+-]+(?:\s+-o\s+\S+|\s+pipefail)*\s*(?:&&|;|\r?\n)+\s*/,
+    /^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*(?:&&|;|\r?\n)+\s*/,
+    /^Set-Location\s+(?:"[^"]+"|'[^']+'|\S+)\s*(?:&&|;|\r?\n)+\s*/i,
+    /^env\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/,
+    /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/,
+  ];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const re of patterns) {
+      const next = s.replace(re, "").trimStart();
+      if (next !== s) {
+        s = next;
+        changed = true;
+      }
+    }
+  }
+  return s;
+}
+
 export function classifyCmd(cmd) {
-  const c = String(cmd || "").trim();
+  const c = stripCommandWrappers(cmd);
   if (c.includes("codex exec") || c.includes("codex review")) return "codex";
   if (c.includes("gh run watch")) return "gh_run_watch";
   if (c.includes("gh run ") || c.includes("gh pr ")) return "gh_other";
@@ -54,6 +80,57 @@ export function classifyCmd(cmd) {
   return "other";
 }
 
+function scanSkillNames(dir, sourceLabel, byName) {
+  if (!fs.existsSync(dir)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const sm = path.join(dir, entry.name, "SKILL.md");
+    if (!fs.existsSync(sm)) continue;
+    let name = entry.name;
+    try {
+      const head = fs.readFileSync(sm, "utf8").slice(0, 2048);
+      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
+      const nm = fm ? /^name:\s*(.+)$/m.exec(fm[1]) : null;
+      if (nm?.[1])
+        name = nm[1]
+          .trim()
+          .replace(/^["']|["']$/g, "")
+          .trim();
+    } catch {
+      // fall back to directory name
+    }
+    const list = byName.get(name) || [];
+    if (!list.includes(sourceLabel)) list.push(sourceLabel);
+    byName.set(name, list);
+  }
+}
+
+export function findDuplicateSkills({ homeDir = os.homedir() } = {}) {
+  const byName = new Map();
+  scanSkillNames(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", byName);
+  const pluginsRoot = path.join(homeDir, ".gemini", "config", "plugins");
+  if (fs.existsSync(pluginsRoot)) {
+    try {
+      for (const p of fs.readdirSync(pluginsRoot, { withFileTypes: true })) {
+        if (!p.isDirectory() && !p.isSymbolicLink()) continue;
+        scanSkillNames(path.join(pluginsRoot, p.name, "skills"), `plugin:${p.name}`, byName);
+      }
+    } catch {
+      // ignore unreadable plugin dir
+    }
+  }
+  return [...byName.entries()]
+    .filter(([, sources]) => sources.length > 1)
+    .map(([name, sources]) => ({ name, sources }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 function inc(map, key, by = 1) {
   map.set(key, (map.get(key) || 0) + by);
 }
@@ -62,7 +139,14 @@ function topEntries(map, limit) {
   return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
 }
 
-export function findTranscripts({ brainDir = null, surface = "all", sessions = 10, conversation = null, env = process.env, homeDir } = {}) {
+export function findTranscripts({
+  brainDir = null,
+  surface = "all",
+  sessions = 10,
+  conversation = null,
+  env = process.env,
+  homeDir,
+} = {}) {
   const roots = discoverBrainDirs({ brainDir, surface, env, homeDir });
   if (conversation) {
     for (const root of roots) {
@@ -99,6 +183,26 @@ export function findTranscripts({ brainDir = null, surface = "all", sessions = 1
   return found.slice(0, sessions);
 }
 
+function makeRoleBucket() {
+  return {
+    sessions: 0,
+    turns: 0,
+    toolTurns: 0,
+    singleToolTurns: 0,
+    uncachedIn: 0,
+    cacheRead: 0,
+    outTok: 0,
+    billableEq: 0,
+  };
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
 export function auditTranscriptFiles(transcriptEntries) {
   let totalTurns = 0;
   let toolTurns = 0;
@@ -115,6 +219,19 @@ export function auditTranscriptFiles(transcriptEntries) {
   let zeroToolCacheRead = 0;
   const turnCacheReads = [];
   let checkpoints = 0;
+
+  const rootStats = makeRoleBucket();
+  const subagentStats = makeRoleBucket();
+  const subagentModels = new Map();
+  const subagentRequestedModels = new Map();
+  const rootTurn1Tokens = [];
+  const cacheDrops = {
+    count: 0,
+    uncachedIn: 0,
+    under120s: { count: 0, uncachedIn: 0 },
+    over120s: { count: 0, uncachedIn: 0 },
+    unknown: { count: 0, uncachedIn: 0 },
+  };
 
   let readTotal = 0;
   let readSmall = 0;
@@ -148,7 +265,14 @@ export function auditTranscriptFiles(transcriptEntries) {
     const tpath = item.path;
     const convId = path.basename(path.dirname(path.dirname(path.dirname(tpath))));
     const stepsDir = path.join(path.dirname(path.dirname(tpath)), "steps");
+    const isSub = isSubagentTranscript(tpath);
+    const roleBucket = isSub ? subagentStats : rootStats;
+    roleBucket.sessions += 1;
+
     const pending = [];
+    let prevPlanner = null;
+    let sessionTurns = 0;
+    let subModel = "";
 
     const lines = fs.readFileSync(tpath, "utf8").split(/\r?\n/);
     for (const rawLine of lines) {
@@ -163,15 +287,54 @@ export function auditTranscriptFiles(transcriptEntries) {
       const evType = ev.type || "";
       if (evType === "CHECKPOINT") {
         checkpoints += 1;
+        prevPlanner = null;
       } else if (evType === "PLANNER_RESPONSE") {
         totalTurns += 1;
+        sessionTurns += 1;
+        roleBucket.turns += 1;
+
         const uIn = Number(ev.input_tokens || 0);
         const uCr = Number(ev.cache_read_tokens || 0);
         const uOut = Number(ev.output_tokens || 0);
         uncachedIn += uIn;
         cacheRead += uCr;
         outTok += uOut;
+        roleBucket.uncachedIn += uIn;
+        roleBucket.cacheRead += uCr;
+        roleBucket.outTok += uOut;
+        roleBucket.billableEq += uIn + uCr * 0.1 + uOut * 5;
         turnCacheReads.push(uCr);
+
+        if (sessionTurns === 1 && !isSub && uIn + uCr > 0) {
+          rootTurn1Tokens.push(uIn + uCr);
+        }
+        if (isSub && ev.model) {
+          subModel = String(ev.model);
+        }
+
+        const curTs = ev.created_at ? Date.parse(ev.created_at) : Number.NaN;
+        if (
+          prevPlanner !== null &&
+          prevPlanner.cacheRead >= CACHE_DROP_MIN_PREV &&
+          uIn > CACHE_DROP_MIN_UNCACHED &&
+          uCr < prevPlanner.cacheRead * 0.7
+        ) {
+          cacheDrops.count += 1;
+          cacheDrops.uncachedIn += uIn;
+          const gapSec =
+            !Number.isNaN(curTs) && !Number.isNaN(prevPlanner.ts) ? (curTs - prevPlanner.ts) / 1000 : Number.NaN;
+          if (Number.isNaN(gapSec)) {
+            cacheDrops.unknown.count += 1;
+            cacheDrops.unknown.uncachedIn += uIn;
+          } else if (gapSec < 120) {
+            cacheDrops.under120s.count += 1;
+            cacheDrops.under120s.uncachedIn += uIn;
+          } else {
+            cacheDrops.over120s.count += 1;
+            cacheDrops.over120s.uncachedIn += uIn;
+          }
+        }
+        prevPlanner = { cacheRead: uCr, ts: curTs };
 
         pending.length = 0;
         const toolCalls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
@@ -182,8 +345,10 @@ export function auditTranscriptFiles(transcriptEntries) {
         }
 
         toolTurns += 1;
+        roleBucket.toolTurns += 1;
         if (toolCalls.length === 1) {
           singleToolTurns += 1;
+          roleBucket.singleToolTurns += 1;
           singleUncachedIn += uIn;
           singleCacheRead += uCr;
           const tc0 = toolCalls[0];
@@ -206,7 +371,7 @@ export function auditTranscriptFiles(transcriptEntries) {
           if (name === "read_file") {
             readTotal += 1;
             const filePath = String(targs.Path || "");
-            inc(readPerFile, `${path.basename(filePath)}(${convId.slice(0, 8)})`);
+            inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
             const ext = path.extname(filePath).toLowerCase();
             if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
               highCtxImageReads += 1;
@@ -234,6 +399,7 @@ export function auditTranscriptFiles(transcriptEntries) {
             } else {
               inc(subagentCustomCalls, subType || "<empty>");
             }
+            inc(subagentRequestedModels, String(targs.Model || "inherit").trim() || "inherit");
           } else if (name === "call_mcp_tool" && targs.ServerName === "codebase-memory-mcp") {
             cbmCalls += 1;
             if (targs.ToolName === "index_repository" && targs.Arguments?.status === true) {
@@ -279,6 +445,10 @@ export function auditTranscriptFiles(transcriptEntries) {
       }
     }
 
+    if (isSub && sessionTurns > 0) {
+      inc(subagentModels, subModel || "unknown");
+    }
+
     if (fs.existsSync(stepsDir) && fs.statSync(stepsDir).isDirectory()) {
       for (const entry of fs.readdirSync(stepsDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -296,12 +466,21 @@ export function auditTranscriptFiles(transcriptEntries) {
     }
   }
 
+  rootStats.billableEq = Math.round(rootStats.billableEq);
+  subagentStats.billableEq = Math.round(subagentStats.billableEq);
+
   return {
     sessionsCount: transcriptEntries.length,
     sessionsLabels: transcriptEntries.map((e) => {
       const cid = path.basename(path.dirname(path.dirname(path.dirname(e.path)))).slice(0, 8);
       return `${cid}(${e.surface})`;
     }),
+    rootStats,
+    subagentStats,
+    subagentModels,
+    subagentRequestedModels,
+    rootTurn1Tokens,
+    cacheDrops,
     totalTurns,
     toolTurns,
     zeroToolTurns,
@@ -342,7 +521,7 @@ export function auditTranscriptFiles(transcriptEntries) {
   };
 }
 
-export function formatReport(r) {
+export function formatReport(r, opts = {}) {
   const fmt = (n) => Math.round(n).toLocaleString("en-US");
   const lines = [];
   lines.push(`# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns)`);
@@ -355,9 +534,39 @@ export function formatReport(r) {
       `output=${fmt(r.outTok)} | est. billable_eq(1:0.1:5)=${fmt(billableEq)}`,
   );
 
+  const rootHit =
+    r.rootStats.uncachedIn + r.rootStats.cacheRead > 0
+      ? ((100 * r.rootStats.cacheRead) / (r.rootStats.uncachedIn + r.rootStats.cacheRead)).toFixed(1)
+      : "0.0";
+  const subHit =
+    r.subagentStats.uncachedIn + r.subagentStats.cacheRead > 0
+      ? ((100 * r.subagentStats.cacheRead) / (r.subagentStats.uncachedIn + r.subagentStats.cacheRead)).toFixed(1)
+      : "0.0";
+  lines.push(
+    `- Root vs Subagent: root=${r.rootStats.sessions} (${r.rootStats.turns} turns, ${rootHit}% hit, billable_eq=${fmt(r.rootStats.billableEq)}) | ` +
+      `subagents=${r.subagentStats.sessions} (${r.subagentStats.turns} turns, ${subHit}% hit, billable_eq=${fmt(r.subagentStats.billableEq)})`,
+  );
+  if (r.subagentModels.size > 0) {
+    lines.push(
+      `  - Subagent models: ${topEntries(r.subagentModels, 6)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`,
+    );
+  }
+  if (r.rootTurn1Tokens.length > 0) {
+    const maxT1 = r.rootTurn1Tokens.reduce((m, v) => Math.max(m, v), 0);
+    lines.push(
+      `- Turn-1 root baseline: median=${fmt(median(r.rootTurn1Tokens))}, max=${fmt(maxT1)} (${r.rootTurn1Tokens.length} root sessions)`,
+    );
+  }
+  lines.push(
+    `- Non-checkpoint cache drops: ${r.cacheDrops.count} (${fmt(r.cacheDrops.uncachedIn)} uncached_in | ` +
+      `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count})`,
+  );
+
   if (r.totalTurns > 0) {
     const avgCr = r.cacheRead / r.totalTurns;
-    const peakCr = r.turnCacheReads.reduce((m, v) => (v > m ? v : m), 0);
+    const peakCr = r.turnCacheReads.reduce((m, v) => Math.max(m, v), 0);
     const zeroPct = ((100 * r.zeroToolTurns) / r.totalTurns).toFixed(1);
     lines.push(
       `- Context pressure: avg cache_read/turn=${fmt(avgCr)}, peak=${fmt(peakCr)}, checkpoints=${r.checkpoints} | ` +
@@ -385,12 +594,16 @@ export function formatReport(r) {
   );
   if (r.singleToolKinds.size > 0) {
     lines.push(
-      `  - Top single-tool tools: ${topEntries(r.singleToolKinds, 6).map(([k, v]) => `${k}=${v}`).join(", ")}`,
+      `  - Top single-tool tools: ${topEntries(r.singleToolKinds, 6)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`,
     );
   }
   if (r.singleCmdKinds.size > 0) {
     lines.push(
-      `  - Top single-tool commands: ${topEntries(r.singleCmdKinds, 6).map(([k, v]) => `${k}=${v}`).join(", ")}`,
+      `  - Top single-tool commands: ${topEntries(r.singleCmdKinds, 6)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`,
     );
   }
 
@@ -399,7 +612,9 @@ export function formatReport(r) {
   );
   if (r.readPerFile.size > 0) {
     lines.push(
-      `  - Hottest repeated files: ${topEntries(r.readPerFile, 5).map(([k, v]) => `${k}:${v}x`).join(", ")}`,
+      `  - Hottest repeated files: ${topEntries(r.readPerFile, 5)
+        .map(([k, v]) => `${k}:${v}x`)
+        .join(", ")}`,
     );
   }
 
@@ -420,7 +635,14 @@ export function formatReport(r) {
     `- Subagents (R8 4x quota guard): builtin(1x)=${r.subagentBuiltinCalls}, ` +
     `custom(4x-risk)=${customSubTotal}, define_subagent=${r.defineSubagentCalls}`;
   if (r.subagentCustomCalls.size > 0) {
-    subMsg += ` [${topEntries(r.subagentCustomCalls, 5).map(([k, v]) => `${k}=${v}`).join(", ")}]`;
+    subMsg += ` [${topEntries(r.subagentCustomCalls, 5)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ")}]`;
+  }
+  if (r.subagentRequestedModels.size > 0) {
+    subMsg += ` | requested models: ${topEntries(r.subagentRequestedModels, 5)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ")}`;
   }
   lines.push(subMsg);
   lines.push(`- Code lookup: shell grep/rg=${r.grepCmds} vs codebase-memory-mcp=${r.cbmCalls}`);
@@ -433,11 +655,19 @@ export function formatReport(r) {
       .join(", ");
     lines.push(`  - By command kind: ${ov}`);
   }
+  if (Array.isArray(opts.duplicateSkills)) {
+    if (opts.duplicateSkills.length === 0) {
+      lines.push("- Duplicate skills (user vs plugins): 0");
+    } else {
+      const list = opts.duplicateSkills.map((d) => `${d.name} (${d.sources.join(" + ")})`).join(", ");
+      lines.push(`- Duplicate skills (user vs plugins): ${opts.duplicateSkills.length} [${list}]`);
+    }
+  }
   return lines.join("\n");
 }
 
 function parseCliArgs(argv) {
-  const opts = { brainDir: null, surface: "all", sessions: 10, conversation: null };
+  const opts = { brainDir: null, surface: "all", sessions: 10, conversation: null, checkSkills: true };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--brain-dir" && i + 1 < argv.length) {
@@ -448,6 +678,8 @@ function parseCliArgs(argv) {
       opts.sessions = Math.max(1, Number.parseInt(argv[++i], 10) || 10);
     } else if (a === "--conversation" && i + 1 < argv.length) {
       opts.conversation = argv[++i];
+    } else if (a === "--no-skill-check") {
+      opts.checkSkills = false;
     }
   }
   return opts;
@@ -462,6 +694,7 @@ if (isMain) {
     process.exitCode = 1;
   } else {
     const report = auditTranscriptFiles(transcripts);
-    process.stdout.write(`${formatReport(report)}\n`);
+    const duplicateSkills = opts.checkSkills ? findDuplicateSkills() : null;
+    process.stdout.write(`${formatReport(report, { duplicateSkills })}\n`);
   }
 }
