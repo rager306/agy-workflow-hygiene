@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isWslUncPath } from "./host-compat.mjs";
+import { isSubagentPayload, isWslUncPath, readJsonFileSafe, stripBom } from "./host-compat.mjs";
 
 export const MAX_SNAPSHOT_BYTES = 1536;
 export const SCAN_BUDGET_MS = process.platform === "win32" ? 600 : 250;
@@ -46,18 +46,26 @@ const SKIP_DIR_NAMES = new Set([
   ".vs",
 ]);
 
-export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir()) {
+function normDirKey(dirPath) {
+  return String(dirPath || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir(), env = process.env) {
   if (!cwd) return true;
   if (process.platform === "win32" && isWslUncPath(cwd)) return true;
   const resolved = path.resolve(cwd);
   const parsed = path.parse(resolved);
   if (resolved === parsed.root) return true;
 
-  const norm = resolved.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const normHome = path.resolve(homeDir).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const norm = normDirKey(resolved);
+  const resolvedHome = path.resolve(homeDir);
+  const normHome = normDirKey(resolvedHome);
   if (norm === normHome) return true;
 
-  const blocked = [
+  const blocked = new Set([
     "/tmp",
     "/var",
     "/etc",
@@ -68,17 +76,21 @@ export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir()) {
     "/proc",
     "/sys",
     "/dev",
-    "c:/windows",
-    "c:/program files",
-    "c:/program files (x86)",
-    "c:/users",
-  ];
-  return blocked.includes(norm);
-}
-
-function isSubagentPayload(payload) {
-  if (payload?.isSubagent === true) return true;
-  return typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim().length > 0;
+    "/home",
+    "/users",
+  ]);
+  const homeParent = path.dirname(resolvedHome);
+  if (homeParent && homeParent !== path.parse(homeParent).root) {
+    const base = path.basename(homeParent).toLowerCase();
+    if (base === "home" || base === "users") {
+      blocked.add(normDirKey(homeParent));
+    }
+  }
+  for (const key of ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]) {
+    const val = (env?.[key] || "").trim();
+    if (val) blocked.add(normDirKey(val));
+  }
+  return blocked.has(norm);
 }
 
 function collectGitSummary(cwd) {
@@ -121,7 +133,7 @@ function collectTree(cwd, budgetMs) {
   try {
     topEntries = fs.readdirSync(cwd, { withFileTypes: true });
   } catch {
-    return lines;
+    return { lines, entryCount: 0 };
   }
 
   topEntries.sort((a, b) => {
@@ -129,17 +141,17 @@ function collectTree(cwd, budgetMs) {
     return cmpName(a, b);
   });
 
+  const visibleEntries = topEntries.filter((entry) => !SKIP_DIR_NAMES.has(entry.name));
   const deadlineMs = Date.now() + budgetMs;
   const maxTop = 24;
   let shownTop = 0;
-  for (const entry of topEntries) {
+  for (const entry of visibleEntries) {
     if (shownTop > 0 && Date.now() > deadlineMs) {
       lines.push("... (scan budget reached)");
       break;
     }
-    if (SKIP_DIR_NAMES.has(entry.name)) continue;
     if (shownTop >= maxTop) {
-      lines.push(`... (+${topEntries.length - shownTop} more top-level entries)`);
+      lines.push(`... (+${visibleEntries.length - shownTop} more top-level entries)`);
       break;
     }
     shownTop += 1;
@@ -165,19 +177,16 @@ function collectTree(cwd, budgetMs) {
       lines.push(entry.name);
     }
   }
-  return lines;
+  return { lines, entryCount: shownTop };
 }
 
 function collectEntrypoints(cwd) {
   const notes = [];
 
-  const pkgPath = path.join(cwd, "package.json");
-  if (fs.existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      const scripts = pkg?.scripts && typeof pkg.scripts === "object" ? Object.keys(pkg.scripts).slice(0, 10) : [];
-      if (scripts.length > 0) notes.push(`package.json scripts: ${scripts.join(", ")}`);
-    } catch {}
+  const pkg = readJsonFileSafe(path.join(cwd, "package.json"));
+  if (pkg && typeof pkg === "object") {
+    const scripts = pkg?.scripts && typeof pkg.scripts === "object" ? Object.keys(pkg.scripts).slice(0, 10) : [];
+    if (scripts.length > 0) notes.push(`package.json scripts: ${scripts.join(", ")}`);
   }
 
   const cargoPath = path.join(cwd, "Cargo.toml");
@@ -193,7 +202,7 @@ function collectEntrypoints(cwd) {
     const jpath = path.join(cwd, jf);
     if (fs.existsSync(jpath)) {
       try {
-        const raw = fs.readFileSync(jpath, "utf8");
+        const raw = stripBom(fs.readFileSync(jpath, "utf8"));
         const recipes = [];
         for (const ln of raw.split(/\r?\n/)) {
           const m = /^([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+[^:=]*)?:(?!=)/.exec(ln);
@@ -226,11 +235,12 @@ function truncateUtf8(str, maxBytes) {
 }
 
 export function buildWorkspaceSnapshot(cwd, opts = {}) {
-  const homeDir = opts.homeDir ?? os.homedir();
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
   const maxBytes = opts.maxBytes ?? MAX_SNAPSHOT_BYTES;
   const budgetMs = opts.budgetMs ?? SCAN_BUDGET_MS;
 
-  if (isUnsafeSnapshotRoot(cwd, homeDir)) return null;
+  if (isUnsafeSnapshotRoot(cwd, homeDir, env)) return null;
   try {
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return null;
   } catch {
@@ -238,7 +248,7 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   }
 
   const git = collectGitSummary(cwd);
-  const tree = collectTree(cwd, budgetMs);
+  const { lines: tree, entryCount } = collectTree(cwd, budgetMs);
   const entrypoints = collectEntrypoints(cwd);
 
   const parts = [`[Workspace Snapshot] root: ${path.basename(path.resolve(cwd))}`];
@@ -254,8 +264,8 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
 
   const text = truncateUtf8(parts.join("\n"), maxBytes);
   const badge = git
-    ? `> **Workspace Snapshot:** \`${git.branch}\` (${git.dirtyCount === 0 ? "clean" : `${git.dirtyCount} changed`}) · ${tree.length} top entries`
-    : `> **Workspace Snapshot:** ${tree.length} top entries`;
+    ? `> **Workspace Snapshot:** \`${git.branch}\` (${git.dirtyCount === 0 ? "clean" : `${git.dirtyCount} changed`}) · ${entryCount} top entries`
+    : `> **Workspace Snapshot:** ${entryCount} top entries`;
 
   return { text, badge };
 }
@@ -267,7 +277,7 @@ export function handleSessionStart(payload, env = process.env) {
   if (isSubagentPayload(payload)) return {};
 
   const cwd = String(payload?.cwd || payload?.workspacePaths?.[0] || "").trim();
-  const snap = buildWorkspaceSnapshot(cwd);
+  const snap = buildWorkspaceSnapshot(cwd, { env });
   if (!snap) return {};
 
   return {
@@ -284,7 +294,7 @@ export function handleSessionStart(payload, env = process.env) {
 
 export function runCli() {
   try {
-    const raw = fs.readFileSync(0, "utf8").trim();
+    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
     const payload = raw ? JSON.parse(raw) : {};
     const out = handleSessionStart(payload && typeof payload === "object" ? payload : {}, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);

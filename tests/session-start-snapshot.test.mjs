@@ -10,12 +10,41 @@ import {
   MAX_SNAPSHOT_BYTES,
 } from "../scripts/session-start-snapshot.mjs";
 
-test("isUnsafeSnapshotRoot blocks root, home, and OS directories", () => {
-  const fakeHome = path.join(os.tmpdir(), "fake-home-dir");
-  assert.equal(isUnsafeSnapshotRoot(fakeHome, fakeHome), true);
-  assert.equal(isUnsafeSnapshotRoot(path.parse(fakeHome).root, fakeHome), true);
-  assert.equal(isUnsafeSnapshotRoot("", fakeHome), true);
-  assert.equal(isUnsafeSnapshotRoot(path.join(fakeHome, "project-a"), fakeHome), false);
+test("isUnsafeSnapshotRoot blocks dynamic OS roots, home, and parent users dir", () => {
+  const fakeUsersParent = path.join(os.tmpdir(), "users");
+  const fakeHome = path.join(fakeUsersParent, "dev-home");
+  const dynamicEnv = {
+    SystemRoot: path.join(os.tmpdir(), "CustomWin"),
+    ProgramFiles: path.join(os.tmpdir(), "CustomProgFiles"),
+  };
+  assert.equal(isUnsafeSnapshotRoot(fakeHome, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(fakeUsersParent, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(dynamicEnv.SystemRoot, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(dynamicEnv.ProgramFiles, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(path.parse(fakeHome).root, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot("", fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(path.join(fakeHome, "project-a"), fakeHome, dynamicEnv), false);
+});
+
+test("buildWorkspaceSnapshot excludes truncation sentinel from entry count and handles UTF-8 BOM package.json", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-snap-many-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, "package.json"),
+      `\uFEFF${JSON.stringify({ name: "bom-demo", scripts: { build: "node build.mjs" } })}`,
+      "utf8",
+    );
+    for (let i = 0; i < 30; i += 1) {
+      fs.writeFileSync(path.join(tmp, `file-${String(i).padStart(2, "0")}.txt`), "x\n", "utf8");
+    }
+    const snap = buildWorkspaceSnapshot(tmp);
+    assert.ok(snap);
+    assert.match(snap.text, /package\.json scripts: build/);
+    assert.match(snap.text, /\.\.\. \(\+\d+ more top-level entries\)/);
+    assert.match(snap.badge, /24 top entries/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("buildWorkspaceSnapshot emits <=1.5KiB snapshot with tree and entrypoints, skipping node_modules/target", () => {

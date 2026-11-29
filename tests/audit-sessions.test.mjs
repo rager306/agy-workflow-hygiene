@@ -23,6 +23,12 @@ test("classifyCmd identifies cross-platform, workflow, and wrapped commands", ()
   assert.equal(classifyCmd("env RUST_LOG=debug cargo test --workspace"), "cargo_test");
   assert.equal(classifyCmd("Set-Location repo; Select-String -Pattern foo"), "grep_rg");
   assert.equal(classifyCmd("set -e\ncd repo\ngit status --short"), "git");
+  assert.equal(classifyCmd('git commit -m "fix rg harness"'), "git");
+  assert.equal(classifyCmd("git grep foo src/"), "grep_rg");
+  assert.equal(classifyCmd("python3 -m pytest tests/"), "test_runner");
+  assert.equal(classifyCmd("pnpm test -- --reporter=dot"), "test_runner");
+  assert.equal(classifyCmd("node -e 'console.log(1)'"), "inline_script");
+  assert.equal(classifyCmd("python3 -c 'print(1)'"), "inline_script");
 });
 
 test("findTranscripts discovers CLI and IDE surfaces and audits R8 custom-agent 4x risk", () => {
@@ -397,6 +403,96 @@ test("scanSkillInventory and scanMcpConfig report Turn-1 footprint, disable-mode
     assert.match(text, /Unused active user skills \(0 reads in window\): 1\/2 \[bloated-unused\(~\d+t\)\]/);
     assert.match(text, /Global MCP servers: 3 enabled, 1 disabled/);
     assert.match(text, /Unused enabled MCP servers \(0 calls in window\): idle-mcp \(tip: agy mcp disable <name>\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auditTranscriptFiles splits chained vs genuine single-tool turns, counts streaks, tracks view_file, oversized kinds, and cache-drop causes", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v24-"));
+  try {
+    const convDir = path.join(tmp, ".gemini", "antigravity-ide", "brain", "conv-v24", ".system_generated");
+    const logDir = path.join(convDir, "logs");
+    const step4Dir = path.join(convDir, "steps", "4");
+    const step6Dir = path.join(convDir, "steps", "6");
+    for (const d of [logDir, step4Dir, step6Dir]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(step4Dir, "output.txt"), "x".repeat(12_000), "utf8");
+    fs.writeFileSync(path.join(step6Dir, "output.txt"), "y".repeat(15_000), "utf8");
+
+    const lines = [
+      // Turn 1: R5-compliant chained run_command -> NOT genuine unbatched
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-11-30T00:00:00Z",
+        input_tokens: 18000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git status && git diff --stat") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 2, status: "DONE", content: "ok" }),
+      // Turn 2: oversized pnpm test (lone simple run_command -> genuine streak 1)
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        created_at: "2026-11-30T00:00:10Z",
+        input_tokens: 2000,
+        cache_read_tokens: 100000,
+        output_tokens: 100,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("pnpm test") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 4, status: "DONE", content: "ok" }),
+      // Turn 3: oversized python3 -c (genuine streak 2)
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 5,
+        created_at: "2026-11-30T00:00:20Z",
+        input_tokens: 2000,
+        cache_read_tokens: 110000,
+        output_tokens: 100,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("python3 -c 'print(1)'") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 6, status: "DONE", content: "ok" }),
+      // SYSTEM_MESSAGE wakeup followed by <120s cache drop + IDE view_file on image (genuine streak 3!)
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        step_index: 7,
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=task-1\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 8,
+        created_at: "2026-11-30T00:00:45Z",
+        input_tokens: 160000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [{ name: "view_file", args: { AbsolutePath: JSON.stringify("/repo/shot.png") } }],
+      }),
+    ];
+    fs.writeFileSync(path.join(logDir, "transcript.jsonl"), `\uFEFF${lines.join("\n")}\n`, "utf8");
+
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "ide", sessions: 10 });
+    assert.equal(entries.length, 1);
+    const report = auditTranscriptFiles(entries);
+
+    assert.equal(report.singleToolTurns, 4);
+    assert.equal(report.singleChainedCmdTurns, 1);
+    assert.equal(report.genuineSingleToolTurns, 3);
+    assert.equal(report.singleStreaksGe3, 1);
+    assert.equal(report.maxSingleStreak, 3);
+    assert.equal(report.readTotal, 1);
+    assert.equal(report.highCtxImageReads, 1);
+    assert.equal(report.oversizedCountByKind.get("test_runner"), 1);
+    assert.equal(report.oversizedCountByKind.get("inline_script"), 1);
+    assert.equal(report.cacheDrops.byCause.system_wakeup, 1);
+
+    const text = formatReport(report);
+    assert.match(text, /genuine unbatched=3\/4 \(75\.0%\)/);
+    assert.match(text, /chained run_command\(R5\)=1\/4 \(25\.0%\)/);
+    assert.match(text, /streaks\(>=3\)=1, max=3/);
+    assert.match(text, /causes: wakeup=1, user=0, tool=0, other=0/);
+    assert.match(text, /test_runner=1/);
+    assert.match(text, /inline_script=1/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

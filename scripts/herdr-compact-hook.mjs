@@ -19,15 +19,22 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isSubagentTranscript, isWslUncPath, resolveDataDirs } from "./host-compat.mjs";
+import {
+  isSubagentPayload,
+  isSubagentTranscript,
+  isWslUncPath,
+  readJsonFileSafe,
+  resolveDataDirs,
+  stripBom,
+  writeFileAtomic,
+} from "./host-compat.mjs";
 
-export { isSubagentTranscript };
+export { isSubagentPayload, isSubagentTranscript };
 
 export const DEFAULT_THRESHOLD_STR = "360K";
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 export const REQUEST_MAX_AGE_SECONDS = 600;
 export const DISPATCH_COOLDOWN_SECONDS = 120;
-export const TAIL_READ_BYTES = 512 * 1024;
 export const GIT_LEDGER_TIMEOUT_MS = 1500;
 
 export const OVERLAY_MARKERS = [
@@ -127,14 +134,6 @@ export function isCompactInput(raw) {
   return COMPACT_CMD_RE.test(normalizeUserText(raw));
 }
 
-export function isSubagentPayload(payload) {
-  if (payload?.isSubagent === true) return true;
-  if (typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim()) {
-    return true;
-  }
-  return false;
-}
-
 export function scanLinesForMetrics(lines, seed = null) {
   let lastCkptStep = typeof seed?.last_checkpoint_step === "number" ? seed.last_checkpoint_step : -1;
   let lastUserStep = typeof seed?.last_user_step === "number" ? seed.last_user_step : -1;
@@ -145,7 +144,7 @@ export function scanLinesForMetrics(lines, seed = null) {
   let sawAny = Boolean(seed?.saw_any);
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
+    const line = stripBom(rawLine).trim();
     if (!line) continue;
     let ev;
     try {
@@ -272,54 +271,27 @@ export function readTranscriptMetrics(transcriptPath, prevCursor = null) {
 }
 
 function loadConvState(stateDir, convId) {
-  const filePath = path.join(stateDir, `${convId}.json`);
-  try {
-    if (fs.existsSync(filePath)) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (parsed && typeof parsed === "object") return parsed;
-    }
-  } catch {
-    // ignore corrupt state
-  }
-  return {};
+  const parsed = readJsonFileSafe(path.join(stateDir, `${convId}.json`));
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
 }
 
 function saveConvState(stateDir, convId, state) {
   try {
-    fs.mkdirSync(stateDir, { recursive: true });
-    const filePath = path.join(stateDir, `${convId}.json`);
-    const tmpPath = `${filePath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
+    writeFileAtomic(path.join(stateDir, `${convId}.json`), `${JSON.stringify(state, null, 2)}\n`);
   } catch {
     // fail open
   }
 }
 
 export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec = Date.now() / 1000) {
-  const candidates = [path.join(requestDir, `${convId}.json`)];
-  if (process.platform !== "win32") {
-    const legacy = path.join("/tmp/agy-compact-request", `${convId}.json`);
-    if (legacy !== candidates[0]) candidates.push(legacy);
-  }
+  const reqPath = path.join(requestDir, `${convId}.json`);
+  if (!fs.existsSync(reqPath)) return null;
 
-  const reqPath = candidates.find((p) => fs.existsSync(p));
-  if (!reqPath) return null;
-
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(reqPath, "utf8"));
-  } catch {
-    try {
-      fs.rmSync(reqPath, { force: true });
-    } catch {}
-    return null;
-  }
+  const raw = readJsonFileSafe(reqPath);
   try {
     fs.rmSync(reqPath, { force: true });
   } catch {}
-
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const requestedAt = Number(raw.requested_at || 0);
   if (requestedAt && nowSec - requestedAt > REQUEST_MAX_AGE_SECONDS) {
     logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} ignored expired compact request`);
@@ -475,7 +447,9 @@ export function handlePreInvocation(payload, env = process.env) {
 
   const threshold = resolveThreshold(env);
   const activeTokens = metrics.active_tokens;
-  if (!compactCmd && threshold > 0) {
+  const suppressCompactWarn =
+    compactCmd && (lastCkpt <= metrics.last_user_step || metrics.planner_turns_since_checkpoint <= 1);
+  if (!suppressCompactWarn && threshold > 0) {
     const activeK = Math.trunc(activeTokens / 1000);
     const threshK = Math.trunc(threshold / 1000);
     if (activeTokens >= threshold && state.last_soft_yield_checkpoint_step !== lastCkpt) {
@@ -528,7 +502,6 @@ export function handleStop(payload, env = process.env, opts = {}) {
   if (payload?.fullyIdle !== true) return {};
   if (payload?.terminationReason !== "NO_TOOL_CALL") return {};
   if (isSubagentPayload(payload)) return {};
-  if (isCompactInput(payload?.lastUserInput)) return {};
 
   const convId = String(payload?.conversationId || "").trim();
   const tpath = String(payload?.transcriptPath || "").trim();
@@ -545,7 +518,13 @@ export function handleStop(payload, env = process.env, opts = {}) {
     state.transcript_cursor = metrics.next_cursor_state;
     saveConvState(stateDir, convId, state);
   }
-  if (isCompactInput(metrics.last_user_text)) return {};
+  const isCompactTurn = isCompactInput(payload?.lastUserInput) || isCompactInput(metrics.last_user_text);
+  if (
+    isCompactTurn &&
+    (metrics.last_checkpoint_step <= metrics.last_user_step || metrics.planner_turns_since_checkpoint === 0)
+  ) {
+    return {};
+  }
 
   const nowSec = opts.nowSec ?? Date.now() / 1000;
   const explicitReq = consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec);
@@ -561,8 +540,8 @@ export function handleStop(payload, env = process.env, opts = {}) {
     if (threshold <= 0 || activeTokens < threshold) return {};
     if (
       state.last_dispatch_checkpoint_step === metrics.last_checkpoint_step &&
-      (state.last_dispatch_user_step === metrics.last_user_step ||
-        nowSec - Number(state.last_dispatch_ts || 0) < DISPATCH_COOLDOWN_SECONDS)
+      state.last_dispatch_user_step === metrics.last_user_step &&
+      nowSec - Number(state.last_dispatch_ts || 0) < DISPATCH_COOLDOWN_SECONDS
     ) {
       logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`);
       return {};
@@ -672,7 +651,7 @@ function handleDispatch(argv, env = process.env) {
 
   let agent;
   try {
-    const info = JSON.parse(getRes.stdout || "{}");
+    const info = JSON.parse(stripBom(getRes.stdout || "{}"));
     agent = info?.result?.agent || {};
   } catch {
     logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} invalid_agent_json`);
@@ -735,7 +714,7 @@ function handleDispatch(argv, env = process.env) {
 }
 
 function readStdinPayload() {
-  const raw = fs.readFileSync(0, "utf8").trim();
+  const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
   if (!raw) return {};
   const data = JSON.parse(raw);
   return data && typeof data === "object" ? data : {};

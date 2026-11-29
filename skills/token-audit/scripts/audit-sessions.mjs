@@ -11,13 +11,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverBrainDirs, isSubagentTranscript } from "../../../scripts/host-compat.mjs";
+import {
+  discoverBrainDirs,
+  discoverBuiltinSkillDirs,
+  isSubagentTranscript,
+  readJsonFileSafe,
+  resolveGeminiConfigDir,
+  resolveGeminiHome,
+  stripBom,
+} from "../../../scripts/host-compat.mjs";
 
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 const CACHE_DROP_MIN_PREV = 25_000;
 const CACHE_DROP_MIN_UNCACHED = 25_000;
+const OVERSIZED_STEP_BYTES = 10_240;
+const CHARS_PER_TOKEN = 3.8;
+const BILLABLE_CACHE_WEIGHT = 0.1;
+const BILLABLE_OUT_WEIGHT = 5;
 
 function unwrapArg(val) {
   if (typeof val === "string") {
@@ -62,35 +74,30 @@ function stripCommandWrappers(raw) {
   return s;
 }
 
+export function isChainedShellCmd(cmd) {
+  const s = String(cmd || "").trim();
+  return s.includes("&&") || s.includes("||") || s.includes(";") || s.includes("|") || s.includes("\n");
+}
+
 export function classifyCmd(cmd) {
   const c = stripCommandWrappers(cmd);
   if (c.includes("codex exec") || c.includes("codex review")) return "codex";
   if (c.includes("gh run watch")) return "gh_run_watch";
   if (c.includes("gh run ") || c.includes("gh pr ")) return "gh_other";
   if (c.includes("gitnexus")) return "gitnexus";
-  if (/\b(preflight|governor|harness)\b/i.test(c)) return "harness_reports";
   if (c.includes("just gate")) return "just_gate";
   if (c.includes("cargo deny")) return "cargo_deny";
   if (c.includes("cargo clippy")) return "cargo_clippy";
   if (c.includes("cargo check")) return "cargo_check";
   if (c.includes("cargo test") || c.includes("cargo nextest")) return "cargo_test";
-  if (/\b(rg|grep|Select-String)\b/i.test(c)) return "grep_rg";
+  if (/\b(?:pnpm\s+test|npm\s+test|node\s+--test|pytest)\b/i.test(c)) return "test_runner";
+  if (/^git\s+grep\b/i.test(c)) return "grep_rg";
   if (/^git\s+/i.test(c)) return "git";
+  if (/\b(?:python3?\s+(?:-c\b|-(?:\s|$))|node\s+-e\b)/i.test(c)) return "inline_script";
+  if (/\b(preflight|governor|harness)\b/i.test(c)) return "harness_reports";
+  if (/\b(rg|grep|Select-String)\b/i.test(c)) return "grep_rg";
   if (/^(ls|dir|Get-ChildItem)\b/i.test(c)) return "ls";
   return "other";
-}
-
-function stripBom(text) {
-  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
-
-function readJsonFileSafe(filePath) {
-  if (!fs.existsSync(filePath)) return null;
-  try {
-    return JSON.parse(stripBom(fs.readFileSync(filePath, "utf8")));
-  } catch {
-    return null;
-  }
 }
 
 function parseSkillFrontmatter(text, fallbackName) {
@@ -160,7 +167,7 @@ function scanSkillDir(dir, sourceLabel, group, state) {
 
     let parsed = { name: entry.name, description: "", disableModelInvocation: false };
     try {
-      parsed = parseSkillFrontmatter(fs.readFileSync(sm, "utf8").slice(0, 4096), entry.name);
+      parsed = parseSkillFrontmatter(fs.readFileSync(sm, "utf8"), entry.name);
     } catch {
       // fall back to directory name
     }
@@ -192,10 +199,17 @@ function isPluginDisabled(pluginDir, pluginName, pluginsConfig) {
     return !cfgEntry.enabled;
   }
   const manifest = readJsonFileSafe(path.join(pluginDir, "plugin.json"));
+  const manifestEntry = manifest?.name ? pluginsConfig?.[manifest.name] : null;
+  if (manifestEntry && typeof manifestEntry === "object" && typeof manifestEntry.enabled === "boolean") {
+    return !manifestEntry.enabled;
+  }
   return manifest?.disabled === true;
 }
 
-export function scanSkillInventory({ homeDir = os.homedir(), includeBuiltin = true } = {}) {
+export function scanSkillInventory(opts = {}) {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const env = opts.env ?? (opts.homeDir ? {} : process.env);
+  const includeBuiltin = opts.includeBuiltin ?? true;
   const state = {
     seenPaths: new Set(),
     byName: new Map(),
@@ -206,17 +220,20 @@ export function scanSkillInventory({ homeDir = os.homedir(), includeBuiltin = tr
     activeUserSkills: [],
   };
 
-  scanSkillDir(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", "user", state);
-  scanSkillDir(path.join(homeDir, ".gemini", "config", "skills"), "~/.gemini/config/skills", "user", state);
-  scanSkillDir(path.join(homeDir, ".gemini", "skills"), "~/.gemini/skills", "user", state);
+  const geminiHome = resolveGeminiHome({ env, homeDir });
+  const geminiConfig = resolveGeminiConfigDir({ env, homeDir });
 
-  const globalCfg = readJsonFileSafe(path.join(homeDir, ".gemini", "config", "config.json"));
+  scanSkillDir(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", "user", state);
+  scanSkillDir(path.join(geminiConfig, "skills"), "~/.gemini/config/skills", "user", state);
+  scanSkillDir(path.join(geminiHome, "skills"), "~/.gemini/skills", "user", state);
+
+  const globalCfg = readJsonFileSafe(path.join(geminiConfig, "config.json"));
   const pluginsConfig =
     globalCfg?.plugins && typeof globalCfg.plugins === "object" && !Array.isArray(globalCfg.plugins)
       ? globalCfg.plugins
       : null;
 
-  const pluginsRoot = path.join(homeDir, ".gemini", "config", "plugins");
+  const pluginsRoot = path.join(geminiConfig, "plugins");
   if (fs.existsSync(pluginsRoot)) {
     try {
       for (const p of fs.readdirSync(pluginsRoot, { withFileTypes: true })) {
@@ -231,7 +248,9 @@ export function scanSkillInventory({ homeDir = os.homedir(), includeBuiltin = tr
   }
 
   if (includeBuiltin) {
-    scanSkillDir(path.join(homeDir, ".gemini", "antigravity-cli", "builtin", "skills"), "builtin", "builtin", state);
+    for (const builtinDir of discoverBuiltinSkillDirs({ env, homeDir })) {
+      scanSkillDir(builtinDir, "builtin", "builtin", state);
+    }
   }
 
   const duplicates = [...state.byName.entries()]
@@ -243,19 +262,22 @@ export function scanSkillInventory({ homeDir = os.homedir(), includeBuiltin = tr
     activeCount: state.activeCount,
     manualOnlyCount: state.manualOnlyCount,
     totalPromptChars: state.totalPromptChars,
-    estTokens: Math.round(state.totalPromptChars / 3.8),
+    estTokens: Math.round(state.totalPromptChars / CHARS_PER_TOKEN),
     bySource: state.bySource,
     activeUserSkills: state.activeUserSkills,
     duplicates,
   };
 }
 
-export function findDuplicateSkills({ homeDir = os.homedir() } = {}) {
-  return scanSkillInventory({ homeDir, includeBuiltin: false }).duplicates;
+export function findDuplicateSkills(opts = {}) {
+  return scanSkillInventory({ ...opts, includeBuiltin: false }).duplicates;
 }
 
-export function scanMcpConfig({ homeDir = os.homedir(), mcpConfigPath = null } = {}) {
-  const cfgPath = mcpConfigPath || path.join(homeDir, ".gemini", "config", "mcp_config.json");
+export function scanMcpConfig(opts = {}) {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const env = opts.env ?? (opts.homeDir ? {} : process.env);
+  const mcpConfigPath = opts.mcpConfigPath ?? null;
+  const cfgPath = mcpConfigPath || path.join(resolveGeminiConfigDir({ env, homeDir }), "mcp_config.json");
   const parsed = readJsonFileSafe(cfgPath);
   const servers = parsed?.mcpServers;
   if (!servers || typeof servers !== "object" || Array.isArray(servers)) return null;
@@ -292,10 +314,18 @@ export function findTranscripts({
 } = {}) {
   const roots = discoverBrainDirs({ brainDir, surface, env, homeDir });
   if (conversation) {
+    if (/[/\\]/.test(conversation) || conversation === "." || conversation === "..") {
+      return [];
+    }
     for (const root of roots) {
       const candidate = path.join(root.dir, conversation, ".system_generated", "logs", "transcript.jsonl");
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return [{ surface: root.surface, path: candidate, mtimeMs: fs.statSync(candidate).mtimeMs }];
+      try {
+        const st = fs.statSync(candidate);
+        if (st.isFile()) {
+          return [{ surface: root.surface, path: candidate, mtimeMs: st.mtimeMs }];
+        }
+      } catch {
+        // skip
       }
     }
     return [];
@@ -351,7 +381,12 @@ export function auditTranscriptFiles(transcriptEntries) {
   let toolTurns = 0;
   let zeroToolTurns = 0;
   let singleToolTurns = 0;
+  let singleChainedCmdTurns = 0;
+  let genuineSingleToolTurns = 0;
+  let singleStreaksGe3 = 0;
+  let maxSingleStreak = 0;
   const singleToolKinds = new Map();
+  const genuineSingleToolKinds = new Map();
   const singleCmdKinds = new Map();
 
   let uncachedIn = 0;
@@ -374,6 +409,12 @@ export function auditTranscriptFiles(transcriptEntries) {
     under120s: { count: 0, uncachedIn: 0 },
     over120s: { count: 0, uncachedIn: 0 },
     unknown: { count: 0, uncachedIn: 0 },
+    byCause: {
+      system_wakeup: 0,
+      user_input: 0,
+      tool_step: 0,
+      other: 0,
+    },
   };
 
   let readTotal = 0;
@@ -416,10 +457,17 @@ export function auditTranscriptFiles(transcriptEntries) {
 
     const pending = [];
     let prevPlanner = null;
+    let prevNonPlannerCause = "other";
     let sessionTurns = 0;
     let subModel = "";
+    let currentGenuineStreak = 0;
+    const flushStreak = () => {
+      if (currentGenuineStreak >= 3) singleStreaksGe3 += 1;
+      if (currentGenuineStreak > maxSingleStreak) maxSingleStreak = currentGenuineStreak;
+      currentGenuineStreak = 0;
+    };
 
-    const lines = fs.readFileSync(tpath, "utf8").split(/\r?\n/);
+    const lines = stripBom(fs.readFileSync(tpath, "utf8")).split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line) continue;
@@ -433,6 +481,14 @@ export function auditTranscriptFiles(transcriptEntries) {
       if (evType === "CHECKPOINT") {
         checkpoints += 1;
         prevPlanner = null;
+        prevNonPlannerCause = "other";
+        flushStreak();
+      } else if (evType === "USER_INPUT") {
+        prevNonPlannerCause = "user_input";
+        flushStreak();
+      } else if (evType === "SYSTEM_MESSAGE") {
+        const msg = String(ev.content || "");
+        prevNonPlannerCause = msg.includes("[Message]") ? "system_wakeup" : "other";
       } else if (evType === "PLANNER_RESPONSE") {
         totalTurns += 1;
         sessionTurns += 1;
@@ -447,7 +503,7 @@ export function auditTranscriptFiles(transcriptEntries) {
         roleBucket.uncachedIn += uIn;
         roleBucket.cacheRead += uCr;
         roleBucket.outTok += uOut;
-        roleBucket.billableEq += uIn + uCr * 0.1 + uOut * 5;
+        roleBucket.billableEq += uIn + uCr * BILLABLE_CACHE_WEIGHT + uOut * BILLABLE_OUT_WEIGHT;
         turnCacheReads.push(uCr);
 
         if (sessionTurns === 1 && !isSub && uIn + uCr > 0) {
@@ -466,6 +522,7 @@ export function auditTranscriptFiles(transcriptEntries) {
         ) {
           cacheDrops.count += 1;
           cacheDrops.uncachedIn += uIn;
+          cacheDrops.byCause[prevNonPlannerCause] = (cacheDrops.byCause[prevNonPlannerCause] || 0) + 1;
           const gapSec =
             !Number.isNaN(curTs) && !Number.isNaN(prevPlanner.ts) ? (curTs - prevPlanner.ts) / 1000 : Number.NaN;
           if (Number.isNaN(gapSec)) {
@@ -480,12 +537,14 @@ export function auditTranscriptFiles(transcriptEntries) {
           }
         }
         prevPlanner = { cacheRead: uCr, ts: curTs };
+        prevNonPlannerCause = "other";
 
         pending.length = 0;
         const toolCalls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
         if (toolCalls.length === 0) {
           zeroToolTurns += 1;
           zeroToolCacheRead += uCr;
+          flushStreak();
           continue;
         }
 
@@ -500,6 +559,15 @@ export function auditTranscriptFiles(transcriptEntries) {
           const name0 = tc0.name || "unknown";
           inc(singleToolKinds, name0);
           const args0 = parseArgsObj(tc0.args);
+          const isChained = name0 === "run_command" && isChainedShellCmd(args0.CommandLine || "");
+          if (isChained) {
+            singleChainedCmdTurns += 1;
+            flushStreak();
+          } else {
+            genuineSingleToolTurns += 1;
+            inc(genuineSingleToolKinds, name0);
+            currentGenuineStreak += 1;
+          }
           if (name0 === "run_command") {
             inc(singleCmdKinds, classifyCmd(args0.CommandLine || ""));
           } else if (name0 === "manage_task" && args0.Action === "status") {
@@ -507,6 +575,8 @@ export function auditTranscriptFiles(transcriptEntries) {
           } else if (name0 === "schedule") {
             scheduleStandaloneTurns += 1;
           }
+        } else {
+          flushStreak();
         }
 
         for (const tc of toolCalls) {
@@ -519,18 +589,16 @@ export function auditTranscriptFiles(transcriptEntries) {
             if (skillMatch?.[1]) {
               inc(skillReads, skillMatch[1].toLowerCase());
             }
-            if (name === "read_file") {
-              readTotal += 1;
-              inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
-              const ext = path.extname(filePath).toLowerCase();
-              if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
-                highCtxImageReads += 1;
-              }
-              const s = targs.StartLine;
-              const e = targs.EndLine;
-              if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
-                readSmall += 1;
-              }
+            readTotal += 1;
+            inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
+            const ext = path.extname(filePath).toLowerCase();
+            if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
+              highCtxImageReads += 1;
+            }
+            const s = targs.StartLine;
+            const e = targs.EndLine;
+            if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
+              readSmall += 1;
             }
           } else if (name === "run_command") {
             cmdTotal += 1;
@@ -563,7 +631,9 @@ export function auditTranscriptFiles(transcriptEntries) {
           }
           pending.push([name, kind]);
         }
-      } else if (evType === "GENERIC" && pending.length > 0) {
+      } else if (evType === "GENERIC") {
+        prevNonPlannerCause = "tool_step";
+        if (pending.length === 0) continue;
         const [tname, kind] = pending.shift();
         const content = String(ev.content || "");
         const status = String(ev.status || "");
@@ -580,7 +650,7 @@ export function auditTranscriptFiles(transcriptEntries) {
             const outTxt = path.join(stepsDir, String(stepIdx), "output.txt");
             try {
               const sz = fs.statSync(outTxt).size;
-              if (sz > 10_240) {
+              if (sz > OVERSIZED_STEP_BYTES) {
                 inc(oversizedByKind, kind, sz);
                 inc(oversizedCountByKind, kind, 1);
               }
@@ -600,6 +670,8 @@ export function auditTranscriptFiles(transcriptEntries) {
       }
     }
 
+    flushStreak();
+
     if (isSub && sessionTurns > 0) {
       inc(subagentModels, subModel || "unknown");
     }
@@ -610,7 +682,7 @@ export function auditTranscriptFiles(transcriptEntries) {
         const outFile = path.join(stepsDir, entry.name, "output.txt");
         try {
           const sz = fs.statSync(outFile).size;
-          if (sz > 10_240) {
+          if (sz > OVERSIZED_STEP_BYTES) {
             oversizedStepFiles += 1;
             oversizedStepBytes += sz;
           }
@@ -640,7 +712,12 @@ export function auditTranscriptFiles(transcriptEntries) {
     toolTurns,
     zeroToolTurns,
     singleToolTurns,
+    singleChainedCmdTurns,
+    genuineSingleToolTurns,
+    singleStreaksGe3,
+    maxSingleStreak,
     singleToolKinds,
+    genuineSingleToolKinds,
     singleCmdKinds,
     uncachedIn,
     cacheRead,
@@ -685,7 +762,7 @@ export function formatReport(r, opts = {}) {
   lines.push(`- Sessions scanned: ${r.sessionsLabels.join(", ")}`);
   const totalInput = r.uncachedIn + r.cacheRead;
   const cacheHitPct = totalInput > 0 ? ((100 * r.cacheRead) / totalInput).toFixed(1) : "0.0";
-  const billableEq = Math.round(r.uncachedIn + r.cacheRead * 0.1 + r.outTok * 5);
+  const billableEq = Math.round(r.uncachedIn + r.cacheRead * BILLABLE_CACHE_WEIGHT + r.outTok * BILLABLE_OUT_WEIGHT);
   lines.push(
     `- Tokens: uncached_in=${fmt(r.uncachedIn)} | cache_read=${fmt(r.cacheRead)} (${cacheHitPct}% cache hit) | ` +
       `output=${fmt(r.outTok)} | est. billable_eq(1:0.1:5)=${fmt(billableEq)}`,
@@ -716,9 +793,11 @@ export function formatReport(r, opts = {}) {
       `- Turn-1 root baseline: median=${fmt(median(r.rootTurn1Tokens))}, max=${fmt(maxT1)} (${r.rootTurn1Tokens.length} root sessions)`,
     );
   }
+  const cause = r.cacheDrops.byCause || { system_wakeup: 0, user_input: 0, tool_step: 0, other: 0 };
   lines.push(
     `- Non-checkpoint cache drops: ${r.cacheDrops.count} (${fmt(r.cacheDrops.uncachedIn)} uncached_in | ` +
-      `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count})`,
+      `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count} | ` +
+      `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other})`,
   );
 
   if (r.totalTurns > 0) {
@@ -745,13 +824,18 @@ export function formatReport(r, opts = {}) {
   }
 
   const pctSingle = r.toolTurns ? ((100 * r.singleToolTurns) / r.toolTurns).toFixed(1) : "0.0";
+  const pctGenuine = r.toolTurns ? ((100 * r.genuineSingleToolTurns) / r.toolTurns).toFixed(1) : "0.0";
+  const pctChained = r.toolTurns ? ((100 * r.singleChainedCmdTurns) / r.toolTurns).toFixed(1) : "0.0";
   lines.push(
-    `- Single-tool turns: ${r.singleToolTurns}/${r.toolTurns} (${pctSingle}%) | ` +
+    `- Single-tool turns: genuine unbatched=${r.genuineSingleToolTurns}/${r.toolTurns} (${pctGenuine}%) | ` +
+      `chained run_command(R5)=${r.singleChainedCmdTurns}/${r.toolTurns} (${pctChained}%) | ` +
+      `total=${r.singleToolTurns}/${r.toolTurns} (${pctSingle}%) | ` +
+      `streaks(>=3)=${r.singleStreaksGe3}, max=${r.maxSingleStreak} | ` +
       `uncached=${fmt(r.singleUncachedIn)}, cache_read=${fmt(r.singleCacheRead)}`,
   );
-  if (r.singleToolKinds.size > 0) {
+  if (r.genuineSingleToolKinds.size > 0) {
     lines.push(
-      `  - Top single-tool tools: ${topEntries(r.singleToolKinds, 6)
+      `  - Top genuine single-tool tools: ${topEntries(r.genuineSingleToolKinds, 6)
         .map(([k, v]) => `${k}=${v}`)
         .join(", ")}`,
     );
@@ -840,7 +924,9 @@ export function formatReport(r, opts = {}) {
       )
       .sort((a, b) => b.promptChars - a.promptChars || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (inv.activeUserSkills.length > 0 && unusedUser.length > 0) {
-      const topUnused = unusedUser.slice(0, 5).map((s) => `${s.name}(~${Math.round(s.promptChars / 3.8)}t)`);
+      const topUnused = unusedUser
+        .slice(0, 5)
+        .map((s) => `${s.name}(~${Math.round(s.promptChars / CHARS_PER_TOKEN)}t)`);
       const suffix = unusedUser.length > 5 ? ", ..." : "";
       lines.push(
         `  - Unused active user skills (0 reads in window): ${unusedUser.length}/${inv.activeUserSkills.length} ` +
@@ -877,7 +963,8 @@ function parseCliArgs(argv) {
     } else if (a === "--surface" && i + 1 < argv.length) {
       opts.surface = argv[++i];
     } else if (a === "--sessions" && i + 1 < argv.length) {
-      opts.sessions = Math.max(1, Number.parseInt(argv[++i], 10) || 10);
+      const parsed = Number.parseInt(argv[++i], 10);
+      opts.sessions = Number.isFinite(parsed) ? Math.max(1, parsed) : 10;
     } else if (a === "--conversation" && i + 1 < argv.length) {
       opts.conversation = argv[++i];
     } else if (a === "--no-skill-check") {
@@ -898,8 +985,8 @@ if (isMain) {
     process.exitCode = 1;
   } else {
     const report = auditTranscriptFiles(transcripts);
-    const skillInventory = opts.checkSkills ? scanSkillInventory() : null;
-    const mcpConfig = opts.checkMcp ? scanMcpConfig() : null;
+    const skillInventory = opts.checkSkills ? scanSkillInventory({ env: process.env }) : null;
+    const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
     process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
   }
 }
