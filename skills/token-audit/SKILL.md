@@ -28,11 +28,12 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`).
    - `--brain-dir PATH`: override transcript root explicitly.
    - `--conversation ID`: audit a single conversation ID (also reports Q1–Q4 `avg cache_read/turn` quartiles and checkpoint count).
-   - `--no-skill-check`: skip scanning user vs. plugin skill directories for duplicate skills.
+   - `--no-skill-check`: skip scanning skill directories for duplicates and Turn-1 skill footprint.
+   - `--no-mcp-check`: skip scanning global `mcp_config.json` for unused enabled MCP servers.
 
 2. Compare the measured metrics against the targets from `rules/AGENTS.md` (R1–R8):
    - Root vs. Subagent spend & model mix: check that mechanical `research` scouting uses `flash` instead of running 100% of subagents on flagship models.
-   - Turn-1 root baseline & duplicate skills: watch for bloated startup prompt baselines and `Duplicate skills == 0` between `~/.agents/skills/` and installed plugins.
+   - Turn-1 root baseline, skill footprint & global MCP servers: watch for bloated startup prompt baselines, `Duplicate skills == 0`, unused active user skills (convert to manual-only via `disable-model-invocation: true` so `/skill-name` still works at 0 Turn-1 tokens), and unused enabled MCP servers (suspend via `agy mcp disable <name>`).
    - Non-checkpoint cache drops (`>25K` uncached_in with `<70%` cache retention): separate `<120s` mid-work invalidations from `>=120s` idle TTL decay.
    - Single-tool exploratory turns: target `< 15%` (including standalone `update_steps` and wrapper-prefixed shell commands).
    - Zero-tool wait/status turns & standalone `schedule` / `manage_task(status)` / MCP `index_repository(status)` polls: target minimal (`manage_task(status) == 0` within timeout).
