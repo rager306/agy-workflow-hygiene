@@ -76,7 +76,9 @@ function stripCommandWrappers(raw) {
 
 export function isChainedShellCmd(cmd) {
   const s = String(cmd || "").trim();
-  return s.includes("&&") || s.includes("||") || s.includes(";") || s.includes("|") || s.includes("\n");
+  if (s.includes("\n")) return true;
+  const unquoted = s.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
+  return unquoted.includes("&&") || unquoted.includes("||") || unquoted.includes(";") || unquoted.includes("|");
 }
 
 export function classifyCmd(cmd) {
@@ -555,8 +557,6 @@ export function auditTranscriptFiles(transcriptEntries) {
         if (toolCalls.length === 1) {
           singleToolTurns += 1;
           roleBucket.singleToolTurns += 1;
-          singleUncachedIn += uIn;
-          singleCacheRead += uCr;
           const tc0 = toolCalls[0];
           const name0 = tc0.name || "unknown";
           inc(singleToolKinds, name0);
@@ -567,12 +567,15 @@ export function auditTranscriptFiles(transcriptEntries) {
             flushStreak();
           } else {
             genuineSingleToolTurns += 1;
+            singleUncachedIn += uIn;
+            singleCacheRead += uCr;
             inc(genuineSingleToolKinds, name0);
             currentGenuineStreak += 1;
+            if (name0 === "run_command") {
+              inc(singleCmdKinds, classifyCmd(args0.CommandLine || ""));
+            }
           }
-          if (name0 === "run_command") {
-            inc(singleCmdKinds, classifyCmd(args0.CommandLine || ""));
-          } else if (name0 === "manage_task" && args0.Action === "status") {
+          if (name0 === "manage_task" && args0.Action === "status") {
             manageStatusStandaloneTurns += 1;
           } else if (name0 === "schedule") {
             scheduleStandaloneTurns += 1;
@@ -859,7 +862,7 @@ export function formatReport(r, opts = {}) {
   }
   if (r.singleCmdKinds.size > 0) {
     lines.push(
-      `  - Top single-tool commands: ${topEntries(r.singleCmdKinds, 6)
+      `  - Top genuine single-tool commands: ${topEntries(r.singleCmdKinds, 6)
         .map(([k, v]) => `${k}=${v}`)
         .join(", ")}`,
     );

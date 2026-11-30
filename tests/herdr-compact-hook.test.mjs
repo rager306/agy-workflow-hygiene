@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -795,6 +796,48 @@ test("v2.4.1 regressions: turn-1 read failure does not emit stale ledger, Stop p
       { nowSec: Date.now() / 1000, spawnDispatch: (a) => spawned.push(a) },
     );
     assert.equal(fs.existsSync(reqPath), false, "manual /compact turn must clear stale request file");
+
+    // 4. handlePreInvocation uses workspacePaths[0] when cwd is omitted
+    const gitRepo = path.join(tmp, "ws-repo");
+    fs.mkdirSync(gitRepo, { recursive: true });
+    spawnSync("git", ["init", "-q", "-b", "feat/ws-ledger", gitRepo], { encoding: "utf8" });
+    spawnSync(
+      "git",
+      [
+        "-C",
+        gitRepo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+      ],
+      { encoding: "utf8" },
+    );
+    const wsTp = path.join(tmp, "ws-ledger.jsonl");
+    fs.writeFileSync(
+      wsTp,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "start" }),
+        JSON.stringify({ type: "CHECKPOINT", step_index: 2 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const wsRes = handlePreInvocation(
+      {
+        invocationNum: 0,
+        conversationId: "conv-ws-paths",
+        transcriptPath: wsTp,
+        lastUserInput: "continue",
+        workspacePaths: ["\\\\wsl$\\Ubuntu\\ignored", gitRepo],
+      },
+      env,
+    );
+    assert.equal(wsRes.injectSteps?.length, 1);
+    assert.match(wsRes.injectSteps[0].systemMessage.systemMessage, /feat\/ws-ledger/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

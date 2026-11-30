@@ -446,7 +446,11 @@ export function handlePreInvocation(payload, env = process.env) {
       state.last_recovered_checkpoint_step = lastCkpt;
       stateDirty = true;
     } else {
-      const cwd = String(payload?.cwd || "");
+      const wsCandidate =
+        (Array.isArray(payload?.workspacePaths)
+          ? payload.workspacePaths.find((p) => typeof p === "string" && p.trim() && !isWslUncPath(p.trim()))
+          : "") || "";
+      const cwd = String(wsCandidate || payload?.cwd || "").trim();
       const ledger = collectGitLedger(cwd);
       const ledgerPart = ledger ? ` Workspace \`${cwd}\`: ${ledger}.` : "";
       const sysMsg =
