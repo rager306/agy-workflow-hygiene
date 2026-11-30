@@ -12,6 +12,7 @@ import {
   handlePreToolUse,
   installGlobalHook,
   isSimpleCommand,
+  parseManagerArgs,
   rewriteCommand,
   uninstallGlobalHook,
 } from "../scripts/run-command-guard.mjs";
@@ -38,11 +39,16 @@ test("isSimpleCommand rejects pipes, chains, redirects, subshells, and multiline
 test("rewriteCommand applies conservative cross-platform allowlist rewrites and skips bounded or non-matching commands", () => {
   // Rewritten allowlist commands
   assert.equal(rewriteCommand("gh run watch 12345")?.command, "gh run watch 12345 --compact");
+  assert.equal(rewriteCommand("gh run watch -- 12345")?.command, "gh run watch --compact -- 12345");
   assert.equal(rewriteCommand("cargo deny check")?.command, "cargo deny -L error check");
   assert.equal(rewriteCommand("rg foo src/")?.command, "rg --max-count 80 foo src/");
   assert.equal(rewriteCommand("git grep foo src/")?.command, "git grep -m 80 foo src/");
   assert.equal(rewriteCommand("grep -rn foo src/")?.command, "grep -m 80 -rn foo src/");
   assert.equal(rewriteCommand("docker compose pull")?.command, "docker compose pull -q");
+  assert.equal(rewriteCommand("docker compose pull -- web")?.command, "docker compose pull -q -- web");
+  assert.match(parseManagerArgs(["--hooks-path"]).error, /Missing value/);
+  assert.match(parseManagerArgs(["--bogus"]).error, /Unknown argument/);
+  assert.deepEqual(parseManagerArgs(["--hooks-path", "/tmp/h.json"]), { hooksPath: "/tmp/h.json", error: "" });
   assert.equal(rewriteCommand('rg "foo -c bar" src/')?.command, 'rg --max-count 80 "foo -c bar" src/');
   assert.equal(rewriteCommand('rg --glob="foo -c bar" src/')?.command, 'rg --max-count 80 --glob="foo -c bar" src/');
   assert.equal(rewriteCommand('rg -e"foo -c bar" src/')?.command, 'rg --max-count 80 -e"foo -c bar" src/');

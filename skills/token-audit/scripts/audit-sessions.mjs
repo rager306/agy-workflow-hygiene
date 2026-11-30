@@ -26,13 +26,33 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const SPILL_OUTPUT_PATH_RE = /[/\\]\.system_generated[/\\]steps[/\\]\d+[/\\]output\.txt$/i;
 const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 const CACHE_DROP_MIN_PREV = 25_000;
 const CACHE_DROP_MIN_UNCACHED = 25_000;
 const OVERSIZED_STEP_BYTES = 10_240;
+const LOOP_WARN_THRESHOLD = 3;
+const LOOP_CRITICAL_THRESHOLD = 6;
 const CHARS_PER_TOKEN = 3.8;
 const BILLABLE_CACHE_WEIGHT = 0.1;
 const BILLABLE_OUT_WEIGHT = 5;
+
+function stableJson(val) {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => stableJson(v)).join(",")}]`;
+  const keys = Object.keys(val).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(",")}}`;
+}
+
+function summarizeToolLabel(name, args) {
+  if (name === "run_command") return `run_command:${classifyCmd(args.CommandLine || "")}`;
+  if (name === "call_mcp_tool") return `mcp:${args.ServerName || "?"}/${args.ToolName || "?"}`;
+  if (name === "read_file" || name === "view_file") {
+    const p = String(args.Path || args.AbsolutePath || "");
+    return p ? `${name}:${path.basename(p)}` : name;
+  }
+  return name || "unknown";
+}
 
 function unwrapArg(val) {
   if (typeof val === "string") {
@@ -422,11 +442,20 @@ export function auditTranscriptFiles(transcriptEntries) {
       tool_step: 0,
       other: 0,
     },
+    offenders: [],
+  };
+
+  const loopSignals = {
+    streaksGe3: 0,
+    streaksGe6: 0,
+    maxRepeat: 0,
+    topSignatures: new Map(),
   };
 
   let readTotal = 0;
   let readSmall = 0;
   let highCtxImageReads = 0;
+  let spillRereads = 0;
   const readPerFile = new Map();
   const skillReads = new Map();
 
@@ -474,6 +503,25 @@ export function auditTranscriptFiles(transcriptEntries) {
       currentGenuineStreak = 0;
     };
 
+    let lastTurnSig = "";
+    let lastTurnLabel = "";
+    let currentLoopCount = 0;
+    const flushLoop = () => {
+      if (currentLoopCount >= LOOP_WARN_THRESHOLD) {
+        loopSignals.streaksGe3 += 1;
+        inc(loopSignals.topSignatures, lastTurnLabel || "unknown", currentLoopCount);
+      }
+      if (currentLoopCount >= LOOP_CRITICAL_THRESHOLD) {
+        loopSignals.streaksGe6 += 1;
+      }
+      if (currentLoopCount > loopSignals.maxRepeat) {
+        loopSignals.maxRepeat = currentLoopCount;
+      }
+      lastTurnSig = "";
+      lastTurnLabel = "";
+      currentLoopCount = 0;
+    };
+
     const lines = stripBom(fs.readFileSync(tpath, "utf8")).split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -490,9 +538,11 @@ export function auditTranscriptFiles(transcriptEntries) {
         prevPlanner = null;
         prevNonPlannerCause = "other";
         flushStreak();
+        flushLoop();
       } else if (evType === "USER_INPUT") {
         prevNonPlannerCause = "user_input";
         flushStreak();
+        flushLoop();
       } else if (evType === "SYSTEM_MESSAGE") {
         const msg = String(ev.content || "");
         prevNonPlannerCause = msg.includes("[Message]") ? "system_wakeup" : "other";
@@ -520,6 +570,11 @@ export function auditTranscriptFiles(transcriptEntries) {
           subModel = String(ev.model);
         }
 
+        const toolCalls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
+        const curToolLabels = toolCalls
+          .slice(0, 3)
+          .map((tc) => summarizeToolLabel(tc.name || "", parseArgsObj(tc.args)));
+
         const curTs = ev.created_at ? Date.parse(ev.created_at) : Number.NaN;
         if (
           prevPlanner !== null &&
@@ -542,17 +597,38 @@ export function auditTranscriptFiles(transcriptEntries) {
             cacheDrops.over120s.count += 1;
             cacheDrops.over120s.uncachedIn += uIn;
           }
+          cacheDrops.offenders.push({
+            convId: convId.slice(0, 8),
+            step: ev.step_index ?? sessionTurns,
+            uncachedIn: uIn,
+            prevCacheRead: prevPlanner.cacheRead,
+            gapSec: Number.isNaN(gapSec) ? null : Math.round(gapSec),
+            cause: prevNonPlannerCause,
+            prevTools: prevPlanner.tools,
+            curTools: curToolLabels,
+          });
         }
-        prevPlanner = { cacheRead: uCr, ts: curTs };
+        prevPlanner = { cacheRead: uCr, ts: curTs, tools: curToolLabels };
         prevNonPlannerCause = "other";
 
         pending.length = 0;
-        const toolCalls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
         if (toolCalls.length === 0) {
           zeroToolTurns += 1;
           zeroToolCacheRead += uCr;
           flushStreak();
+          flushLoop();
           continue;
+        }
+
+        const turnSig = toolCalls.map((tc) => `${tc.name || ""}:${stableJson(parseArgsObj(tc.args))}`).join("|");
+        const turnLabel = curToolLabels.join("+") || "unknown";
+        if (turnSig === lastTurnSig) {
+          currentLoopCount += 1;
+        } else {
+          flushLoop();
+          lastTurnSig = turnSig;
+          lastTurnLabel = turnLabel;
+          currentLoopCount = 1;
         }
 
         toolTurns += 1;
@@ -599,6 +675,9 @@ export function auditTranscriptFiles(transcriptEntries) {
             }
             readTotal += 1;
             inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
+            if (SPILL_OUTPUT_PATH_RE.test(filePath)) {
+              spillRereads += 1;
+            }
             const ext = path.extname(filePath).toLowerCase();
             if (IMAGE_EXTS.has(ext) && uIn + uCr >= HIGH_CONTEXT_IMAGE_THRESHOLD) {
               highCtxImageReads += 1;
@@ -694,6 +773,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     }
 
     flushStreak();
+    flushLoop();
 
     if (isSub && sessionTurns > 0) {
       inc(subagentModels, subModel || "unknown");
@@ -718,6 +798,7 @@ export function auditTranscriptFiles(transcriptEntries) {
 
   rootStats.billableEq = Math.round(rootStats.billableEq);
   subagentStats.billableEq = Math.round(subagentStats.billableEq);
+  cacheDrops.offenders.sort((a, b) => b.uncachedIn - a.uncachedIn);
 
   return {
     sessionsCount: transcriptEntries.length,
@@ -731,6 +812,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     subagentRequestedModels,
     rootTurn1Tokens,
     cacheDrops,
+    loopSignals,
     totalTurns,
     toolTurns,
     zeroToolTurns,
@@ -753,6 +835,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     readTotal,
     readSmall,
     highCtxImageReads,
+    spillRereads,
     readPerFile,
     skillReads,
     cmdTotal,
@@ -824,6 +907,15 @@ export function formatReport(r, opts = {}) {
       `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count} | ` +
       `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other})`,
   );
+  if (Array.isArray(r.cacheDrops.offenders) && r.cacheDrops.offenders.length > 0) {
+    const topOffenders = r.cacheDrops.offenders.slice(0, 5).map((o) => {
+      const gap = o.gapSec == null ? "?s" : `${o.gapSec}s`;
+      const prev = o.prevTools?.length ? ` prev=[${o.prevTools.join(",")}]` : "";
+      const cur = o.curTools?.length ? ` cur=[${o.curTools.join(",")}]` : "";
+      return `${o.convId}:${o.step}(${fmt(o.uncachedIn)}t,${gap},${o.cause}${prev}${cur})`;
+    });
+    lines.push(`  - Top cache-break culprits: ${topOffenders.join("; ")}`);
+  }
 
   if (r.totalTurns > 0) {
     const avgCr = r.cacheRead / r.totalTurns;
@@ -892,6 +984,18 @@ export function formatReport(r, opts = {}) {
     `- Polling signals: manage_task(status)=${r.manageStatusPolls} (standalone=${r.manageStatusStandaloneTurns}), ` +
       `standalone schedule=${r.scheduleStandaloneTurns}, mcp index_status=${r.mcpIndexStatusPolls}`,
   );
+  if (r.loopSignals) {
+    let loopLine =
+      `- Loop signals (bounded-autonomy): streaks(>=3)=${r.loopSignals.streaksGe3}, ` +
+      `critical(>=6)=${r.loopSignals.streaksGe6}, max_repeat=${r.loopSignals.maxRepeat}`;
+    if (r.loopSignals.topSignatures?.size > 0) {
+      const sigs = topEntries(r.loopSignals.topSignatures, 5)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
+      loopLine += ` [${sigs}]`;
+    }
+    lines.push(loopLine);
+  }
 
   const editErrPct = r.editTotal ? ((100 * r.editErrors) / r.editTotal).toFixed(1) : "0.0";
   lines.push(`- edit_file: total=${r.editTotal}, errors=${r.editErrors} (${editErrPct}%)`);
@@ -913,7 +1017,8 @@ export function formatReport(r, opts = {}) {
   lines.push(subMsg);
   lines.push(`- Code lookup: shell grep/rg=${r.grepCmds} vs codebase-memory-mcp=${r.cbmCalls}`);
   lines.push(
-    `- Oversized step outputs (>10 KiB): ${r.oversizedStepFiles} files (${(r.oversizedStepBytes / 1024).toFixed(1)} KiB)`,
+    `- Oversized step outputs (>10 KiB): ${r.oversizedStepFiles} files (${(r.oversizedStepBytes / 1024).toFixed(1)} KiB) | ` +
+      `spill_rereads=${r.spillRereads || 0} (extra turns reading output.txt)`,
   );
   if (r.oversizedByKind.size > 0) {
     const ov = topEntries(r.oversizedByKind, 8)

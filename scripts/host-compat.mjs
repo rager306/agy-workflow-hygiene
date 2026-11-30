@@ -4,7 +4,43 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PLUGIN_VERSION_CACHE = new Map();
+const PLUGIN_MANIFEST_CACHE = new Map();
+
+/**
+ * Read the nearest `plugin.json` manifest upward from a script's `import.meta.url`
+ * (cached per directory, never hardcoded).
+ * @param {string} [fromMetaUrl]
+ * @returns {{ name: string, version: string }}
+ */
+export function readPluginManifest(fromMetaUrl = import.meta.url) {
+  let startDir;
+  try {
+    startDir = path.dirname(fileURLToPath(fromMetaUrl));
+  } catch {
+    return { name: "workflow-hygiene", version: "unknown" };
+  }
+  if (PLUGIN_MANIFEST_CACHE.has(startDir)) return PLUGIN_MANIFEST_CACHE.get(startDir);
+
+  let dir = startDir;
+  const info = { name: "workflow-hygiene", version: "unknown" };
+  for (let depth = 0; depth < 5; depth += 1) {
+    const manifest = readJsonFileSafe(path.join(dir, "plugin.json"));
+    if (manifest && typeof manifest === "object") {
+      if (typeof manifest.name === "string" && manifest.name.trim()) {
+        info.name = manifest.name.trim();
+      }
+      if (typeof manifest.version === "string" && manifest.version.trim()) {
+        info.version = manifest.version.trim();
+      }
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  PLUGIN_MANIFEST_CACHE.set(startDir, info);
+  return info;
+}
 
 /**
  * Read the nearest `plugin.json` version upward from a script's `import.meta.url`
@@ -13,28 +49,7 @@ const PLUGIN_VERSION_CACHE = new Map();
  * @returns {string}
  */
 export function readPluginVersion(fromMetaUrl = import.meta.url) {
-  let startDir;
-  try {
-    startDir = path.dirname(fileURLToPath(fromMetaUrl));
-  } catch {
-    return "unknown";
-  }
-  if (PLUGIN_VERSION_CACHE.has(startDir)) return PLUGIN_VERSION_CACHE.get(startDir);
-
-  let dir = startDir;
-  let version = "unknown";
-  for (let depth = 0; depth < 5; depth += 1) {
-    const manifest = readJsonFileSafe(path.join(dir, "plugin.json"));
-    if (typeof manifest?.version === "string" && manifest.version.trim()) {
-      version = manifest.version.trim();
-      break;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  PLUGIN_VERSION_CACHE.set(startDir, version);
-  return version;
+  return readPluginManifest(fromMetaUrl).version;
 }
 
 /**
@@ -144,14 +159,44 @@ export function detectSurface(opts = {}) {
 
 /**
  * Resolve writable state and request directories cleanly across Linux, WSL, and Windows.
- * Prefers Antigravity's PLUGIN_DATA when present, falling back to a per-UID os.tmpdir() subdir.
+ * Resolution order prevents split-brain between plugin hooks (where Antigravity sets `PLUGIN_DATA`)
+ * and agent shell scripts (where Antigravity sets `ANTIGRAVITY_APP_DATA_DIR` without `PLUGIN_DATA`):
+ *   1. Explicit `AGY_WORKFLOW_HYGIENE_DATA_DIR`
+ *   2. `PLUGIN_DATA`
+ *   3. `<ANTIGRAVITY_APP_DATA_DIR>/plugin_data/<plugin-name>`
+ *   4. Existing single-surface `<GEMINI_HOME>/antigravity-{cli,ide,app}/plugin_data/<plugin-name>`
+ *   5. Per-UID `os.tmpdir()` fallback
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ homeDir?: string, fromMetaUrl?: string }} [opts]
  */
-export function resolveDataDirs(env = process.env) {
+export function resolveDataDirs(env = process.env, opts = {}) {
   const override = (env.AGY_WORKFLOW_HYGIENE_DATA_DIR || "").trim();
   const pluginData = (env.PLUGIN_DATA || "").trim();
-  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
-  const base = override || pluginData || path.join(os.tmpdir(), `agy-workflow-hygiene${uidSuffix}`);
+  const pluginName = readPluginManifest(opts.fromMetaUrl ?? import.meta.url).name;
+  const appDataDir = (env.ANTIGRAVITY_APP_DATA_DIR || "").trim();
+
+  let base = override || pluginData;
+  if (!base && appDataDir) {
+    base = path.join(path.resolve(appDataDir), "plugin_data", pluginName);
+  }
+  if (!base && (opts.homeDir || env.GEMINI_HOME || env.HOME || env.USERPROFILE)) {
+    const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+    const geminiRoot = resolveGeminiHome({ env, homeDir: home });
+    const existing = [];
+    for (const surfDir of ["antigravity-cli", "antigravity-ide", "antigravity"]) {
+      const cand = path.join(geminiRoot, surfDir, "plugin_data", pluginName);
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) existing.push(cand);
+      } catch {
+        // ignore unreadable probe
+      }
+    }
+    if (existing.length === 1) base = existing[0];
+  }
+  if (!base) {
+    const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+    base = path.join(os.tmpdir(), `agy-${pluginName}${uidSuffix}`);
+  }
   return {
     baseDir: base,
     stateDir: path.join(base, "state"),

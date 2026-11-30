@@ -37,9 +37,17 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const DEFAULT_THRESHOLD_STR = "360K";
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
+export const DEFAULT_MID_TURN_LIMIT = 512_000;
+export const DEFAULT_THRESHOLD_WINDOW_RATIO = 0.72;
+export const WARNING_THRESHOLD_RATIO = 0.85;
 export const REQUEST_MAX_AGE_SECONDS = 600;
 export const DISPATCH_COOLDOWN_SECONDS = 120;
 export const GIT_LEDGER_TIMEOUT_MS = 1500;
+export const MAX_LEDGER_STATUS_LINES = 25;
+const DISPATCH_SETTLE_MS = 600;
+const DISPATCH_WAIT_TIMEOUT_MS = 15_000;
+const DISPATCH_WAIT_PROC_MS = 20_000;
+const DISPATCH_READ_LINES = 18;
 
 export const OVERLAY_MARKERS = [
   "esc Close",
@@ -110,16 +118,26 @@ export function parseTokenSpec(raw, baseWindow = DEFAULT_CONTEXT_WINDOW) {
   return val == null ? null : Math.max(0, Math.trunc(val));
 }
 
+export function resolveMidTurnLimit(env = process.env) {
+  const customWin = parseTokenSpec(env.AGY_HERDR_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW);
+  const baseWindow = customWin && customWin > 0 ? customWin : DEFAULT_CONTEXT_WINDOW;
+  const override = parseTokenSpec(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, baseWindow);
+  if (override && override > 0) return override;
+  return customWin && customWin > 0 ? Math.min(DEFAULT_MID_TURN_LIMIT, baseWindow) : DEFAULT_MID_TURN_LIMIT;
+}
+
 export function resolveThreshold(env = process.env) {
   const customWin = parseTokenSpec(env.AGY_HERDR_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW);
   const baseWindow = customWin && customWin > 0 ? customWin : DEFAULT_CONTEXT_WINDOW;
   const explicit = parseTokenSpec(env.AGY_HERDR_AUTO_COMPACT_THRESHOLD, baseWindow);
   if (explicit !== null) return explicit;
 
-  const defaultVal = parseTokenSpec(DEFAULT_THRESHOLD_STR, baseWindow) ?? 360_000;
+  const rawDefault = parseTokenSpec(DEFAULT_THRESHOLD_STR, baseWindow) ?? 360_000;
+  const windowCap = Math.trunc(baseWindow * DEFAULT_THRESHOLD_WINDOW_RATIO);
+  const defaultVal = customWin && customWin > 0 ? Math.min(rawDefault, windowCap) : rawDefault;
   const override = parseTokenSpec(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, baseWindow);
   if (override && override < defaultVal + 60_000) {
-    return Math.max(160_000, override - 60_000);
+    return Math.min(defaultVal, Math.max(Math.min(160_000, windowCap), override - 60_000));
   }
   return defaultVal;
 }
@@ -307,8 +325,8 @@ export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, now
     } catch {}
     return null;
   }
-  const requestedAt = Number(raw.requested_at || 0);
-  if (requestedAt && nowSec - requestedAt > REQUEST_MAX_AGE_SECONDS) {
+  const requestedAt = Number(raw.requested_at);
+  if (!Number.isFinite(requestedAt) || requestedAt <= 0 || nowSec - requestedAt > REQUEST_MAX_AGE_SECONDS) {
     try {
       fs.rmSync(reqPath, { force: true });
     } catch {}
@@ -355,18 +373,21 @@ export function collectGitLedger(cwd) {
       timeout: GIT_LEDGER_TIMEOUT_MS,
       windowsHide: true,
     });
-    const lines = String(statusRes.stdout || "")
-      .split(/\r?\n/)
-      .filter((ln) => ln.trim().length > 0);
-
     let statusSummary;
-    if (lines.length === 0) {
-      statusSummary = "clean working tree";
+    if (statusRes.status !== 0 || statusRes.error || statusRes.signal) {
+      statusSummary = "status unavailable";
     } else {
-      const shown = lines.slice(0, 25);
-      const extra = lines.length - shown.length;
-      statusSummary = shown.join("; ");
-      if (extra > 0) statusSummary += ` (+${extra} more)`;
+      const lines = String(statusRes.stdout || "")
+        .split(/\r?\n/)
+        .filter((ln) => ln.trim().length > 0);
+      if (lines.length === 0) {
+        statusSummary = "clean working tree";
+      } else {
+        const shown = lines.slice(0, MAX_LEDGER_STATUS_LINES);
+        const extra = lines.length - shown.length;
+        statusSummary = shown.join("; ");
+        if (extra > 0) statusSummary += ` (+${extra} more)`;
+      }
     }
     return `branch \`${branch}\`, git status: ${statusSummary}`;
   } catch {
@@ -484,11 +505,12 @@ export function handlePreInvocation(payload, env = process.env) {
     const threshK = Math.trunc(threshold / 1000);
     if (activeTokens >= threshold && state.last_soft_yield_checkpoint_step !== lastCkpt) {
       const isHerdr = env.HERDR_ENV === "1";
+      const limitK = Math.trunc(resolveMidTurnLimit(env) / 1000);
       const sysMsg = isHerdr
         ? `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
-          "Finish the current atomic step and end your turn cleanly so Herdr Stop auto-`/compact` runs before the 512K mid-turn compaction limit."
+          `Finish the current atomic step and end your turn cleanly so Herdr Stop auto-\`/compact\` runs before the ${limitK}K mid-turn compaction limit.`
         : `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
-          "Finish the current atomic step and suggest `/compact` or a handoff before hitting the 512K mid-turn compaction limit.";
+          `Finish the current atomic step and suggest \`/compact\` or a handoff before hitting the ${limitK}K mid-turn compaction limit.`;
       const userMd = isHerdr
         ? `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — finishing current atomic step before auto-\`/compact\`. _(workflow-hygiene@${PLUGIN_VERSION})_`
         : `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — consider \`/compact\` or handoff at this milestone. _(workflow-hygiene@${PLUGIN_VERSION})_`;
@@ -503,7 +525,7 @@ export function handlePreInvocation(payload, env = process.env) {
       stateDirty = true;
     } else if (
       env.HERDR_ENV === "1" &&
-      activeTokens >= Math.trunc(threshold * 0.85) &&
+      activeTokens >= Math.trunc(threshold * WARNING_THRESHOLD_RATIO) &&
       state.last_warned_checkpoint_step !== lastCkpt
     ) {
       const pct = Math.round((100 * activeTokens) / threshold);
@@ -674,11 +696,11 @@ function handleDispatch(argv, env = process.env) {
     } catch {}
   };
 
-  sleepMs(600);
+  sleepMs(DISPATCH_SETTLE_MS);
 
   const waitRes = runHerdr(
-    ["agent", "wait", paneId, "--until", "idle", "--until", "done", "--timeout", "15000"],
-    20_000,
+    ["agent", "wait", paneId, "--until", "idle", "--until", "done", "--timeout", String(DISPATCH_WAIT_TIMEOUT_MS)],
+    DISPATCH_WAIT_PROC_MS,
     env,
   );
   if (waitRes.status !== 0) {
@@ -724,7 +746,11 @@ function handleDispatch(argv, env = process.env) {
     return 0;
   }
 
-  const readRes = runHerdr(["agent", "read", paneId, "--source", "visible", "--lines", "18"], 5_000, env);
+  const readRes = runHerdr(
+    ["agent", "read", paneId, "--source", "visible", "--lines", String(DISPATCH_READ_LINES)],
+    5_000,
+    env,
+  );
   if (readRes.status !== 0) {
     logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} agent_read_failed`);
     return 0;
