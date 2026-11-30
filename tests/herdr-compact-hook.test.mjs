@@ -838,6 +838,16 @@ test("v2.4.1 regressions: turn-1 read failure does not emit stale ledger, Stop p
     );
     assert.equal(wsRes.injectSteps?.length, 1);
     assert.match(wsRes.injectSteps[0].systemMessage.systemMessage, /feat\/ws-ledger/);
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
+    assert.ok(
+      wsRes.injectSteps[0].systemMessage.metadata.user_markdown.includes(`workflow-hygiene@${manifestVer}`),
+      "Post-Compaction Ledger badge must include dynamic plugin version tag",
+    );
+    const hookLog = fs.readFileSync(path.join(dataDir, "state", "hook.log"), "utf8");
+    assert.ok(
+      hookLog.includes(`[workflow-hygiene@${manifestVer}]`),
+      "hook.log entries must include [workflow-hygiene@<version>] tag",
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

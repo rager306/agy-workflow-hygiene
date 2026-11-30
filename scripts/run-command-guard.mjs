@@ -14,9 +14,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveGeminiConfigDir, stripBom, writeFileAtomic } from "./host-compat.mjs";
+import { readPluginVersion, resolveGeminiConfigDir, stripBom, writeFileAtomic } from "./host-compat.mjs";
 
 export const HOOK_NAME = "workflow-hygiene-command-guard";
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 const COMPLEX_SHELL_RE = /[\r\n|;&<>`]|(?:\$\()/;
 const RTK_ALLOWLIST_RE =
@@ -269,24 +270,45 @@ export function installGlobalHook(opts = {}) {
     },
   };
   writeFileAtomic(hooksPath, `${JSON.stringify(next, null, 2)}\n`);
-  return { ok: true, status: "installed", hooksPath, hookName: HOOK_NAME };
+  return { ok: true, status: "installed", hooksPath, hookName: HOOK_NAME, pluginVersion: PLUGIN_VERSION };
 }
 
 export function uninstallGlobalHook(opts = {}) {
   const hooksPath = resolveHooksPath(opts);
   if (!fs.existsSync(hooksPath)) {
-    return { ok: true, status: "not_installed", changed: false, hooksPath, hookName: HOOK_NAME };
+    return {
+      ok: true,
+      status: "not_installed",
+      changed: false,
+      hooksPath,
+      hookName: HOOK_NAME,
+      pluginVersion: PLUGIN_VERSION,
+    };
   }
   const existing = readExistingHooksStrict(hooksPath);
   if (!existing.ok) return { ok: false, hooksPath, error: existing.error };
 
   if (!(HOOK_NAME in existing.data)) {
-    return { ok: true, status: "not_installed", changed: false, hooksPath, hookName: HOOK_NAME };
+    return {
+      ok: true,
+      status: "not_installed",
+      changed: false,
+      hooksPath,
+      hookName: HOOK_NAME,
+      pluginVersion: PLUGIN_VERSION,
+    };
   }
   const next = { ...existing.data };
   delete next[HOOK_NAME];
   writeFileAtomic(hooksPath, `${JSON.stringify(next, null, 2)}\n`);
-  return { ok: true, status: "uninstalled", changed: true, hooksPath, hookName: HOOK_NAME };
+  return {
+    ok: true,
+    status: "uninstalled",
+    changed: true,
+    hooksPath,
+    hookName: HOOK_NAME,
+    pluginVersion: PLUGIN_VERSION,
+  };
 }
 
 export function getGlobalHookStatus(opts = {}) {
@@ -301,6 +323,7 @@ export function getGlobalHookStatus(opts = {}) {
     installed,
     hooksPath,
     hookName: HOOK_NAME,
+    pluginVersion: PLUGIN_VERSION,
     rtkOptIn,
     rtkOnPath: rtkOptIn ? checkRtk() : false,
     ...(existing.ok ? {} : { error: existing.error }),

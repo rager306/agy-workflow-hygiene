@@ -495,6 +495,8 @@ test("auditTranscriptFiles splits chained vs genuine single-tool turns, counts s
     assert.equal(report.cacheDrops.byCause.system_wakeup, 1);
 
     const text = formatReport(report);
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
+    assert.ok(text.includes(`[workflow-hygiene@${manifestVer}]`));
     assert.match(text, /genuine unbatched=3\/4 \(75\.0%\)/);
     assert.match(text, /chained run_command\(R5\)=1\/4 \(25\.0%\)/);
     assert.match(text, /streaks\(>=3\)=1, max=3/);

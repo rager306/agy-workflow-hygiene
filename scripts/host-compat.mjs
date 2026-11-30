@@ -2,6 +2,40 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PLUGIN_VERSION_CACHE = new Map();
+
+/**
+ * Read the nearest `plugin.json` version upward from a script's `import.meta.url`
+ * (cached per directory, never hardcoded). Falls back to `"unknown"`.
+ * @param {string} [fromMetaUrl]
+ * @returns {string}
+ */
+export function readPluginVersion(fromMetaUrl = import.meta.url) {
+  let startDir;
+  try {
+    startDir = path.dirname(fileURLToPath(fromMetaUrl));
+  } catch {
+    return "unknown";
+  }
+  if (PLUGIN_VERSION_CACHE.has(startDir)) return PLUGIN_VERSION_CACHE.get(startDir);
+
+  let dir = startDir;
+  let version = "unknown";
+  for (let depth = 0; depth < 5; depth += 1) {
+    const manifest = readJsonFileSafe(path.join(dir, "plugin.json"));
+    if (typeof manifest?.version === "string" && manifest.version.trim()) {
+      version = manifest.version.trim();
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  PLUGIN_VERSION_CACHE.set(startDir, version);
+  return version;
+}
 
 /**
  * Strip a leading UTF-8 BOM (`\uFEFF`) if present.

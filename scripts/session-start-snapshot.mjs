@@ -13,7 +13,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isSubagentPayload, isWslUncPath, readJsonFileSafe, stripBom } from "./host-compat.mjs";
+import { isSubagentPayload, isWslUncPath, readJsonFileSafe, readPluginVersion, stripBom } from "./host-compat.mjs";
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const MAX_SNAPSHOT_BYTES = 1536;
 export const SCAN_BUDGET_MS = process.platform === "win32" ? 600 : 250;
@@ -257,7 +259,7 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   const { lines: tree, entryCount } = collectTree(cwd, Math.max(25, deadlineMs - Date.now()));
   const entrypoints = collectEntrypoints(cwd);
 
-  const parts = [`[Workspace Snapshot] root: ${path.basename(path.resolve(cwd))}`];
+  const parts = [`[Workspace Snapshot] root: ${path.basename(path.resolve(cwd))} (workflow-hygiene@${PLUGIN_VERSION})`];
   if (git) {
     parts.push(`git: branch \`${git.branch}\`, status: ${git.status}`);
   }
@@ -270,8 +272,8 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
 
   const text = truncateUtf8(parts.join("\n"), maxBytes);
   const badge = git
-    ? `> **Workspace Snapshot:** \`${git.branch}\` (${git.dirtyCount === 0 ? "clean" : `${git.dirtyCount} changed`}) · ${entryCount} top entries`
-    : `> **Workspace Snapshot:** ${entryCount} top entries`;
+    ? `> **Workspace Snapshot:** \`${git.branch}\` (${git.dirtyCount === 0 ? "clean" : `${git.dirtyCount} changed`}) · ${entryCount} top entries · \`workflow-hygiene@${PLUGIN_VERSION}\``
+    : `> **Workspace Snapshot:** ${entryCount} top entries · \`workflow-hygiene@${PLUGIN_VERSION}\``;
 
   return { text, badge };
 }

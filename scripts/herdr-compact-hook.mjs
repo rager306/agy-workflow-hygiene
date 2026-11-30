@@ -24,6 +24,7 @@ import {
   isSubagentTranscript,
   isWslUncPath,
   readJsonFileSafe,
+  readPluginVersion,
   resolveDataDirs,
   sanitizeConvId,
   stripBom,
@@ -31,6 +32,8 @@ import {
 } from "./host-compat.mjs";
 
 export { isSubagentPayload, isSubagentTranscript, sanitizeConvId };
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const DEFAULT_THRESHOLD_STR = "360K";
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
@@ -73,7 +76,7 @@ function logLine(stateDir, filename, msg) {
       fs.writeFileSync(filePath, `${old.join("\n")}\n`, "utf8");
     }
     const ts = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-    fs.appendFileSync(filePath, `[${ts}] ${msg}\n`, "utf8");
+    fs.appendFileSync(filePath, `[${ts}] [workflow-hygiene@${PLUGIN_VERSION}] ${msg}\n`, "utf8");
   } catch {
     // Hooks must never fail on logging.
   }
@@ -458,8 +461,8 @@ export function handlePreInvocation(payload, env = process.env) {
         "were evicted by compaction. Re-read files before quoting exact lines or symbols." +
         ledgerPart;
       const userMd = ledger
-        ? `> **Post-Compaction Ledger:** \`${ledger}\``
-        : "> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines.";
+        ? `> **Post-Compaction Ledger:** \`${ledger}\` _(workflow-hygiene@${PLUGIN_VERSION})_`
+        : `> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines. _(workflow-hygiene@${PLUGIN_VERSION})_`;
 
       injectSteps.push({
         systemMessage: {
@@ -487,8 +490,8 @@ export function handlePreInvocation(payload, env = process.env) {
         : `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
           "Finish the current atomic step and suggest `/compact` or a handoff before hitting the 512K mid-turn compaction limit.";
       const userMd = isHerdr
-        ? `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — finishing current atomic step before auto-\`/compact\`.`
-        : `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — consider \`/compact\` or handoff at this milestone.`;
+        ? `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — finishing current atomic step before auto-\`/compact\`. _(workflow-hygiene@${PLUGIN_VERSION})_`
+        : `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — consider \`/compact\` or handoff at this milestone. _(workflow-hygiene@${PLUGIN_VERSION})_`;
       injectSteps.push({
         systemMessage: {
           systemMessage: sysMsg,
@@ -506,7 +509,7 @@ export function handlePreInvocation(payload, env = process.env) {
       const pct = Math.round((100 * activeTokens) / threshold);
       const userMd =
         `> **Context Guard:** \`${activeK}K / ${threshK}K\` (${pct}%) — ` +
-        "auto-`/compact` will run cleanly at the next idle turn boundary inside Herdr.";
+        `auto-\`/compact\` will run cleanly at the next idle turn boundary inside Herdr. _(workflow-hygiene@${PLUGIN_VERSION})_`;
       injectSteps.push({
         systemMessage: {
           systemMessage: "",
