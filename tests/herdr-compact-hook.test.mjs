@@ -13,6 +13,7 @@ import {
   parseTokenSpec,
   readTranscriptMetrics,
   resolveThreshold,
+  sanitizeConvId,
 } from "../scripts/herdr-compact-hook.mjs";
 import { isWslUncPath, resolveConversationId } from "../scripts/host-compat.mjs";
 import { runRequestCompact } from "../skills/compact-seam/scripts/request-compact.mjs";
@@ -707,6 +708,93 @@ test("consumeExplicitRequest and request-compact handle expiry, pane mismatch, B
       "utf8",
     );
     assert.equal(consumeExplicitRequest(reqDir, stateDir, "c-exp", "w1:p9", 1000), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.4.1 regressions: turn-1 read failure does not emit stale ledger, Stop preserves request file for dispatch, and AGY_HERDR_CONTEXT_WINDOW + sanitizeConvId work", () => {
+  const tmp = makeTempDir("wh-v241-");
+  try {
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+
+    // 1. AGY_HERDR_CONTEXT_WINDOW override & sanitizeConvId traversal guard
+    assert.equal(
+      resolveThreshold({ AGY_HERDR_CONTEXT_WINDOW: "2M", AGY_HERDR_AUTO_COMPACT_THRESHOLD: "25%" }),
+      500_000,
+    );
+    assert.equal(sanitizeConvId("../escape"), "");
+    assert.equal(sanitizeConvId("abc/def"), "");
+    assert.equal(sanitizeConvId("conv-123"), "conv-123");
+
+    // 2. Turn-1 read failure (missing transcript) must NOT set pre_invocation_seen=true
+    const tp = path.join(tmp, "delayed.jsonl");
+    assert.deepEqual(
+      handlePreInvocation(
+        { invocationNum: 0, conversationId: "conv-delay", transcriptPath: tp, lastUserInput: "hi", cwd: tmp },
+        env,
+      ),
+      {},
+    );
+    // Now transcript appears with an old checkpoint + post-checkpoint turn -> turn 2 must seed silently (no stale ledger)
+    fs.writeFileSync(
+      tp,
+      `${[
+        JSON.stringify({ type: "CHECKPOINT", step_index: 5 }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 6, input_tokens: 1000, cache_read_tokens: 20000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      handlePreInvocation(
+        { invocationNum: 1, conversationId: "conv-delay", transcriptPath: tp, lastUserInput: "hi", cwd: tmp },
+        env,
+      ),
+      {},
+    );
+
+    // 3. handleStop keeps request file on disk and passes --request-file to detached dispatch
+    const herdrEnv = {
+      ...env,
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p2",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-keep-req",
+    };
+    assert.equal(runRequestCompact(["--continue", "next step"], herdrEnv).code, 0);
+    const reqPath = path.join(dataDir, "requests", "conv-keep-req.json");
+    assert.equal(fs.existsSync(reqPath), true);
+
+    const spawned = [];
+    handleStop(
+      {
+        fullyIdle: true,
+        terminationReason: "NO_TOOL_CALL",
+        conversationId: "conv-keep-req",
+        transcriptPath: tp,
+        lastUserInput: "work",
+      },
+      herdrEnv,
+      { nowSec: Date.now() / 1000, spawnDispatch: (a) => spawned.push(a) },
+    );
+    assert.equal(spawned.length, 1);
+    assert.ok(spawned[0].includes("--request-file"), "dispatch must receive --request-file");
+    assert.equal(fs.existsSync(reqPath), true, "request file must remain on disk until dispatch succeeds");
+
+    // Manual /compact turn (transcript records USER_INPUT /compact at step 7) clears any lingering compact-seam request
+    fs.appendFileSync(tp, `${JSON.stringify({ type: "USER_INPUT", step_index: 7, content: "/compact" })}\n`, "utf8");
+    handleStop(
+      {
+        fullyIdle: true,
+        terminationReason: "NO_TOOL_CALL",
+        conversationId: "conv-keep-req",
+        transcriptPath: tp,
+        lastUserInput: "/compact",
+      },
+      herdrEnv,
+      { nowSec: Date.now() / 1000, spawnDispatch: (a) => spawned.push(a) },
+    );
+    assert.equal(fs.existsSync(reqPath), false, "manual /compact turn must clear stale request file");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

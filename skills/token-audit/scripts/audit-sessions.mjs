@@ -309,6 +309,7 @@ export function findTranscripts({
   surface = "all",
   sessions = 10,
   conversation = null,
+  rootOnly = false,
   env = process.env,
   homeDir,
 } = {}) {
@@ -345,6 +346,7 @@ export function findTranscripts({
       try {
         const st = fs.statSync(tpath);
         if (st.isFile()) {
+          if (rootOnly && isSubagentTranscript(tpath)) continue;
           found.push({ surface: root.surface, path: tpath, mtimeMs: st.mtimeMs });
         }
       } catch {
@@ -658,13 +660,28 @@ export function auditTranscriptFiles(transcriptEntries) {
               // ignore
             }
           }
-        } else if (tname === "edit_file") {
-          if (
-            status === "ERROR" ||
-            errStr ||
-            (content.toLowerCase().includes("target") && content.toLowerCase().includes("not found"))
-          ) {
-            editErrors += 1;
+        } else {
+          if (tname === "edit_file") {
+            if (
+              status === "ERROR" ||
+              errStr ||
+              (content.toLowerCase().includes("target") && content.toLowerCase().includes("not found"))
+            ) {
+              editErrors += 1;
+            }
+          }
+          if (stepIdx != null) {
+            const outTxt = path.join(stepsDir, String(stepIdx), "output.txt");
+            try {
+              const sz = fs.statSync(outTxt).size;
+              if (sz > OVERSIZED_STEP_BYTES) {
+                const label = `tool:${tname || "unknown"}`;
+                inc(oversizedByKind, label, sz);
+                inc(oversizedCountByKind, label, 1);
+              }
+            } catch {
+              // ignore
+            }
           }
         }
       }
@@ -953,6 +970,7 @@ function parseCliArgs(argv) {
     surface: "all",
     sessions: 10,
     conversation: null,
+    rootOnly: false,
     checkSkills: true,
     checkMcp: true,
   };
@@ -967,6 +985,8 @@ function parseCliArgs(argv) {
       opts.sessions = Number.isFinite(parsed) ? Math.max(1, parsed) : 10;
     } else if (a === "--conversation" && i + 1 < argv.length) {
       opts.conversation = argv[++i];
+    } else if (a === "--root-only") {
+      opts.rootOnly = true;
     } else if (a === "--no-skill-check") {
       opts.checkSkills = false;
     } else if (a === "--no-mcp-check") {

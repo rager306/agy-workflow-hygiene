@@ -93,19 +93,24 @@ export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir(), env = process.
   return blocked.has(norm);
 }
 
-function collectGitSummary(cwd) {
+function collectGitSummary(cwd, deadlineMs) {
   try {
+    const rem1 = Math.min(GIT_TIMEOUT_MS, Math.max(50, deadlineMs - Date.now()));
     const branchRes = spawnSync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], {
       encoding: "utf8",
-      timeout: GIT_TIMEOUT_MS,
+      timeout: rem1,
       windowsHide: true,
     });
     if (branchRes.status !== 0) return null;
     const branch = (branchRes.stdout || "").trim() || "HEAD";
 
+    const rem2 = deadlineMs - Date.now();
+    if (rem2 <= 25) {
+      return { branch, status: "status skipped (budget)", dirtyCount: 0 };
+    }
     const statusRes = spawnSync("git", ["-C", cwd, "status", "--short"], {
       encoding: "utf8",
-      timeout: GIT_TIMEOUT_MS,
+      timeout: Math.min(GIT_TIMEOUT_MS, rem2),
       windowsHide: true,
     });
     const dirty = String(statusRes.stdout || "")
@@ -247,8 +252,9 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
     return null;
   }
 
-  const git = collectGitSummary(cwd);
-  const { lines: tree, entryCount } = collectTree(cwd, budgetMs);
+  const deadlineMs = Date.now() + budgetMs;
+  const git = collectGitSummary(cwd, deadlineMs);
+  const { lines: tree, entryCount } = collectTree(cwd, Math.max(25, deadlineMs - Date.now()));
   const entrypoints = collectEntrypoints(cwd);
 
   const parts = [`[Workspace Snapshot] root: ${path.basename(path.resolve(cwd))}`];
@@ -276,8 +282,20 @@ export function handleSessionStart(payload, env = process.env) {
   }
   if (isSubagentPayload(payload)) return {};
 
-  const cwd = String(payload?.cwd || payload?.workspacePaths?.[0] || "").trim();
-  const snap = buildWorkspaceSnapshot(cwd, { env });
+  const candidates = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === "string" && p.trim()) candidates.push(p.trim());
+    }
+  }
+  if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
+    candidates.push(payload.cwd.trim());
+  }
+  let snap = null;
+  for (const cand of candidates) {
+    snap = buildWorkspaceSnapshot(cand, { env });
+    if (snap) break;
+  }
   if (!snap) return {};
 
   return {

@@ -7,7 +7,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveConversationId, resolveDataDirs, writeFileAtomic } from "../../../scripts/host-compat.mjs";
+import {
+  resolveConversationId,
+  resolveDataDirs,
+  sanitizeConvId,
+  writeFileAtomic,
+} from "../../../scripts/host-compat.mjs";
 
 export function runRequestCompact(argv, env = process.env) {
   let continueMsg = "";
@@ -35,8 +40,15 @@ export function runRequestCompact(argv, env = process.env) {
     };
   }
 
+  const safeConvId = sanitizeConvId(convId);
+  if (!safeConvId) {
+    return {
+      code: 1,
+      stderr: "error: invalid conversation ID\n",
+    };
+  }
   const { requestDir } = resolveDataDirs(env);
-  const reqPath = path.join(requestDir, `${convId}.json`);
+  const reqPath = path.join(requestDir, `${safeConvId}.json`);
 
   if (cancel) {
     const removed = fs.existsSync(reqPath);

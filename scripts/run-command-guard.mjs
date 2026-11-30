@@ -49,6 +49,50 @@ function defaultCheckRtk() {
 }
 
 /**
+ * Extract unquoted CLI option tokens (tokens starting with `-`, stopping at `--`)
+ * so flag checks never false-match inside quoted search patterns like `rg "foo -c bar"`.
+ * @param {string} argsStr
+ * @returns {string}
+ */
+function extractOptionText(argsStr) {
+  const s = String(argsStr || "");
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    if (i >= s.length) break;
+    if (s[i] === "'" || s[i] === '"') {
+      const quote = s[i];
+      i += 1;
+      while (i < s.length && s[i] !== quote) {
+        if (quote === '"' && s[i] === "\\" && i + 1 < s.length) i += 2;
+        else i += 1;
+      }
+      if (i < s.length) i += 1;
+      continue;
+    }
+    let unquoted = "";
+    while (i < s.length && !/\s/.test(s[i])) {
+      if (s[i] === "'" || s[i] === '"') {
+        const quote = s[i];
+        i += 1;
+        while (i < s.length && s[i] !== quote) {
+          if (quote === '"' && s[i] === "\\" && i + 1 < s.length) i += 2;
+          else i += 1;
+        }
+        if (i < s.length) i += 1;
+      } else {
+        unquoted += s[i];
+        i += 1;
+      }
+    }
+    if (unquoted === "--") break;
+    if (unquoted.startsWith("-")) tokens.push(unquoted);
+  }
+  return tokens.join(" ");
+}
+
+/**
  * Compute a safe, tool-native rewrite for a simple noisy command, or `null`
  * when the command should execute unmodified.
  * @param {string} rawCmd
@@ -69,8 +113,10 @@ export function rewriteCommand(rawCmd, opts = {}) {
   }
 
   // 1. gh run watch -> append --compact
-  if (/^gh\s+run\s+watch(?:\s|$)/.test(cmd)) {
-    if (!/(?:^|\s)(?:--compact|--help|-h)(?:\s|$)/.test(cmd)) {
+  const ghWatchMatch = /^gh\s+run\s+watch(?:\s+(.*))?$/.exec(cmd);
+  if (ghWatchMatch) {
+    const optText = extractOptionText(ghWatchMatch[1] || "");
+    if (!/(?:^|\s)(?:--compact|--help|-h)(?:\s|$)/.test(optText)) {
       return { command: `${cmd} --compact`, reason: "gh_run_watch_compact" };
     }
     return null;
@@ -79,7 +125,8 @@ export function rewriteCommand(rawCmd, opts = {}) {
   // 2. cargo deny <subcmd> -> insert -L error immediately after `cargo deny`
   const cargoDenyMatch = /^cargo\s+deny\s+(.+)$/.exec(cmd);
   if (cargoDenyMatch) {
-    if (!/(?:^|\s)(?:-L\S*|--log-level(?:=\S*)?|--help|-h|--version|-V)(?:\s|$)/.test(cmd)) {
+    const optText = extractOptionText(cargoDenyMatch[1]);
+    if (!/(?:^|\s)(?:-L\S*|--log-level(?:=\S*)?|--help|-h|--version|-V)(?:\s|$)/.test(optText)) {
       return { command: `cargo deny -L error ${cargoDenyMatch[1]}`, reason: "cargo_deny_error_level" };
     }
     return null;
@@ -88,9 +135,10 @@ export function rewriteCommand(rawCmd, opts = {}) {
   // 3. Bare rg <args> -> insert --max-count 80 (cross-platform tool-native flag)
   const rgMatch = /^rg\s+(.+)$/.exec(cmd);
   if (rgMatch) {
+    const optText = extractOptionText(rgMatch[1]);
     if (
       !/(?:^|\s)(?:-[A-Za-z]*[mcl][A-Za-z0-9]*|--max-count|--count|--count-matches|--files-with-matches|--files|--stats|--version|-V|--help|-h)(?:\s|=|$)/.test(
-        cmd,
+        optText,
       )
     ) {
       return { command: `rg --max-count 80 ${rgMatch[1]}`, reason: "rg_max_count" };
@@ -101,9 +149,10 @@ export function rewriteCommand(rawCmd, opts = {}) {
   // 4. Bare git grep <args> -> insert -m 80
   const gitGrepMatch = /^git\s+grep\s+(.+)$/.exec(cmd);
   if (gitGrepMatch) {
+    const optText = extractOptionText(gitGrepMatch[1]);
     if (
       !/(?:^|\s)(?:-[A-Za-z]*[mcl][A-Za-z0-9]*|--max-count|--count|--files-with-matches|--name-only|--help|-h)(?:\s|=|$)/.test(
-        cmd,
+        optText,
       )
     ) {
       return { command: `git grep -m 80 ${gitGrepMatch[1]}`, reason: "git_grep_max_count" };
@@ -114,9 +163,10 @@ export function rewriteCommand(rawCmd, opts = {}) {
   // 5. Bare grep <args> -> insert -m 80
   const grepMatch = /^grep\s+(.+)$/.exec(cmd);
   if (grepMatch) {
+    const optText = extractOptionText(grepMatch[1]);
     if (
       !/(?:^|\s)(?:-[A-Za-z]*[mcl][A-Za-z0-9]*|--max-count|--count|--files-with-matches|--version|-V|--help)(?:\s|=|$)/.test(
-        cmd,
+        optText,
       )
     ) {
       return { command: `grep -m 80 ${grepMatch[1]}`, reason: "grep_max_count" };
@@ -125,8 +175,10 @@ export function rewriteCommand(rawCmd, opts = {}) {
   }
 
   // 6. docker compose pull -> append -q
-  if (/^docker\s+compose\s+pull(?:\s|$)/.test(cmd)) {
-    if (!/(?:^|\s)(?:-q|--quiet|--help|-h)(?:\s|$)/.test(cmd)) {
+  const dcPullMatch = /^docker\s+compose\s+pull(?:\s+(.*))?$/.exec(cmd);
+  if (dcPullMatch) {
+    const optText = extractOptionText(dcPullMatch[1] || "");
+    if (!/(?:^|\s)(?:-q|--quiet|--help|-h)(?:\s|$)/.test(optText)) {
       return { command: `${cmd} -q`, reason: "docker_compose_pull_quiet" };
     }
     return null;
