@@ -10,6 +10,7 @@ import {
   isSubagentPayload,
   isSubagentTranscript,
   readJsonFileSafe,
+  readPluginVersion,
   resolveGeminiConfigDir,
   resolveGeminiHome,
   stripBom,
@@ -112,6 +113,10 @@ test("detectSurface, discoverBrainDirs, resolveGeminiConfigDir, and discoverBuil
 
     const builtins = discoverBuiltinSkillDirs({ env, homeDir: tmp });
     assert.deepEqual(builtins, [path.resolve(ideBuiltin)]);
+
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
+    assert.equal(readPluginVersion(import.meta.url), manifestVer);
+    assert.equal(readPluginVersion("not-a-file-url"), "unknown");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

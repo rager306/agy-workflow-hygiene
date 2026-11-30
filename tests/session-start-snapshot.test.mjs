@@ -66,6 +66,9 @@ test("buildWorkspaceSnapshot emits <=1.5KiB snapshot with tree and entrypoints, 
     assert.ok(snap);
     assert.ok(Buffer.byteLength(snap.text, "utf8") <= MAX_SNAPSHOT_BYTES);
     assert.match(snap.text, /\[Workspace Snapshot\]/);
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
+    assert.ok(snap.text.includes(`workflow-hygiene@${manifestVer}`));
+    assert.ok(snap.badge.includes(`workflow-hygiene@${manifestVer}`));
     assert.match(snap.text, /package\.json scripts: test, lint/);
     assert.match(snap.text, /Cargo\.toml \(Rust workspace\)/);
     assert.match(snap.text, /Justfile recipes: gate, check/);

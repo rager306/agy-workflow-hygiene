@@ -16,10 +16,13 @@ import {
   discoverBuiltinSkillDirs,
   isSubagentTranscript,
   readJsonFileSafe,
+  readPluginVersion,
   resolveGeminiConfigDir,
   resolveGeminiHome,
   stripBom,
 } from "../../../scripts/host-compat.mjs";
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -778,7 +781,9 @@ export function auditTranscriptFiles(transcriptEntries) {
 export function formatReport(r, opts = {}) {
   const fmt = (n) => Math.round(n).toLocaleString("en-US");
   const lines = [];
-  lines.push(`# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns)`);
+  lines.push(
+    `# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns) [workflow-hygiene@${PLUGIN_VERSION}]`,
+  );
   lines.push(`- Sessions scanned: ${r.sessionsLabels.join(", ")}`);
   const totalInput = r.uncachedIn + r.cacheRead;
   const cacheHitPct = totalInput > 0 ? ((100 * r.cacheRead) / totalInput).toFixed(1) : "0.0";
@@ -1001,6 +1006,10 @@ function parseCliArgs(argv) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(0);
+    throw err;
+  });
   const opts = parseCliArgs(process.argv.slice(2));
   const transcripts = findTranscripts(opts);
   if (transcripts.length === 0) {
