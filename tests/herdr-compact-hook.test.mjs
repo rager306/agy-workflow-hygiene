@@ -33,11 +33,17 @@ test("parseTokenSpec parses K, M, %, off, and raw numbers", () => {
   assert.equal(parseTokenSpec("invalid"), null);
 });
 
-test("resolveThreshold respects explicit env and AGY_CLI_AUTO_COMPACT_OVERRIDE", () => {
+test("resolveThreshold respects explicit env, AGY_HERDR_CONTEXT_WINDOW clamp, and AGY_CLI_AUTO_COMPACT_OVERRIDE", () => {
   assert.equal(resolveThreshold({}), 360_000);
   assert.equal(resolveThreshold({ AGY_HERDR_AUTO_COMPACT_THRESHOLD: "300K" }), 300_000);
   assert.equal(resolveThreshold({ AGY_HERDR_AUTO_COMPACT_THRESHOLD: "off" }), 0);
   assert.equal(resolveThreshold({ AGY_CLI_AUTO_COMPACT_OVERRIDE: "350K" }), 290_000);
+  // Smaller custom context window must clamp default 360K threshold below window (72% = 144K)
+  assert.equal(resolveThreshold({ AGY_HERDR_CONTEXT_WINDOW: "200K" }), 144_000);
+  assert.equal(
+    resolveThreshold({ AGY_HERDR_CONTEXT_WINDOW: "200K", AGY_HERDR_AUTO_COMPACT_THRESHOLD: "180K" }),
+    180_000,
+  );
 });
 
 test("isCompactInput handles raw and <USER_REQUEST> wrapped /compact", () => {
@@ -179,6 +185,18 @@ test("Stop is a no-op outside Herdr and dispatches once inside Herdr on threshol
     handleStop(basePayload, herdrEnv, { nowSec: 1020, spawnDispatch: (args) => spawned.push(args) });
     assert.equal(spawned.length, 2);
     assert.ok(spawned[1].includes("/compact Start Wave 3"));
+
+    // Missing/zero requested_at must expire rather than persisting forever
+    const reqDir = path.join(herdrEnv.AGY_WORKFLOW_HYGIENE_DATA_DIR, "requests");
+    const stateDir = path.join(herdrEnv.AGY_WORKFLOW_HYGIENE_DATA_DIR, "state");
+    fs.mkdirSync(reqDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reqDir, "conv-no-ts.json"),
+      JSON.stringify({ conversation_id: "conv-no-ts", pane_id: "w1:p1", command: "/compact", requested_at: 0 }),
+      "utf8",
+    );
+    assert.equal(consumeExplicitRequest(reqDir, stateDir, "conv-no-ts", "w1:p1", 2000), null);
+    assert.equal(fs.existsSync(path.join(reqDir, "conv-no-ts.json")), false);
 
     // Verify handleStop persisted transcript_cursor and read-only re-read matches without mutating state
     const stateFile = path.join(herdrEnv.AGY_WORKFLOW_HYGIENE_DATA_DIR, "state", "conv-2.json");

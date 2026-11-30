@@ -501,8 +501,78 @@ test("auditTranscriptFiles splits chained vs genuine single-tool turns, counts s
     assert.match(text, /chained run_command\(R5\)=1\/4 \(25\.0%\)/);
     assert.match(text, /streaks\(>=3\)=1, max=3/);
     assert.match(text, /causes: wakeup=1, user=0, tool=0, other=0/);
+    assert.match(text, /Top cache-break culprits:/);
     assert.match(text, /test_runner=1/);
     assert.match(text, /inline_script=1/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auditTranscriptFiles detects bounded-autonomy identical tool loops (3/6), cache-break culprits, and disk-spill output.txt rereads", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v25-"));
+  try {
+    const logDir = path.join(tmp, ".gemini", "antigravity-cli", "brain", "loop1234", ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+
+    const lines = [];
+    // 6 consecutive identical tool calls -> triggers streaksGe3=1, streaksGe6=1, maxRepeat=6
+    for (let i = 1; i <= 6; i += 1) {
+      lines.push(
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: i * 2 - 1,
+          created_at: `2026-11-30T10:00:${String(i * 5).padStart(2, "0")}Z`,
+          input_tokens: i === 1 ? 15000 : 1000,
+          cache_read_tokens: i === 1 ? 0 : 60000,
+          output_tokens: 50,
+          tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("cargo test foo") } }],
+        }),
+      );
+      lines.push(JSON.stringify({ type: "GENERIC", step_index: i * 2, status: "ERROR", content: "failed" }));
+    }
+    // Cache drop followed by spill output.txt reread
+    lines.push(
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 15,
+        created_at: "2026-11-30T10:00:50Z",
+        input_tokens: 75000,
+        cache_read_tokens: 0,
+        output_tokens: 80,
+        tool_calls: [
+          {
+            name: "read_file",
+            args: { Path: JSON.stringify("/workspace/.system_generated/steps/12/output.txt") },
+          },
+        ],
+      }),
+    );
+
+    fs.writeFileSync(path.join(logDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "cli", sessions: 5 });
+    const report = auditTranscriptFiles(entries);
+
+    assert.equal(report.loopSignals.streaksGe3, 1);
+    assert.equal(report.loopSignals.streaksGe6, 1);
+    assert.equal(report.loopSignals.maxRepeat, 6);
+    assert.equal(report.spillRereads, 1);
+    assert.equal(report.cacheDrops.offenders.length, 1);
+    assert.equal(report.cacheDrops.offenders[0].convId, "loop1234");
+    assert.equal(report.cacheDrops.offenders[0].step, 15);
+    assert.deepEqual(report.cacheDrops.offenders[0].prevTools, ["run_command:cargo_test"]);
+    assert.deepEqual(report.cacheDrops.offenders[0].curTools, ["read_file:output.txt"]);
+
+    const text = formatReport(report);
+    assert.match(
+      text,
+      /Loop signals \(bounded-autonomy\): streaks\(>=3\)=1, critical\(>=6\)=1, max_repeat=6 \[run_command:cargo_test=6\]/,
+    );
+    assert.match(text, /spill_rereads=1/);
+    assert.match(
+      text,
+      /Top cache-break culprits: loop1234:15\(75,000t,20s,tool_step prev=\[run_command:cargo_test\] cur=\[read_file:output\.txt\]\)/,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

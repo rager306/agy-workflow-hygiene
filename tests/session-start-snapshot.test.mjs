@@ -22,7 +22,9 @@ test("isUnsafeSnapshotRoot blocks dynamic OS roots, home, and parent users dir",
   assert.equal(isUnsafeSnapshotRoot(dynamicEnv.SystemRoot, fakeHome, dynamicEnv), true);
   assert.equal(isUnsafeSnapshotRoot(dynamicEnv.ProgramFiles, fakeHome, dynamicEnv), true);
   assert.equal(isUnsafeSnapshotRoot(path.parse(fakeHome).root, fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(os.tmpdir(), fakeHome, dynamicEnv), true);
   assert.equal(isUnsafeSnapshotRoot("", fakeHome, dynamicEnv), true);
+  assert.equal(isUnsafeSnapshotRoot(path.join(fakeHome, "project-a"), "", dynamicEnv), false);
   assert.equal(isUnsafeSnapshotRoot(path.join(fakeHome, "project-a"), fakeHome, dynamicEnv), false);
 });
 

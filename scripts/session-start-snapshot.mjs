@@ -19,7 +19,14 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const MAX_SNAPSHOT_BYTES = 1536;
 export const SCAN_BUDGET_MS = process.platform === "win32" ? 600 : 250;
-export const GIT_TIMEOUT_MS = 900;
+export const GIT_TIMEOUT_MS = SCAN_BUDGET_MS;
+export const SNAPSHOT_LIMITS = Object.freeze({
+  maxDirtyLines: 12,
+  maxTopEntries: 24,
+  maxChildPreviews: 8,
+  maxPkgScripts: 10,
+  maxJustRecipes: 12,
+});
 
 const SKIP_DIR_NAMES = new Set([
   ".git",
@@ -63,11 +70,8 @@ export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir(), env = process.
   if (resolved === parsed.root) return true;
 
   const norm = normDirKey(resolved);
-  const resolvedHome = path.resolve(homeDir);
-  const normHome = normDirKey(resolvedHome);
-  if (norm === normHome) return true;
-
   const blocked = new Set([
+    normDirKey(os.tmpdir()),
     "/tmp",
     "/var",
     "/etc",
@@ -81,11 +85,15 @@ export function isUnsafeSnapshotRoot(cwd, homeDir = os.homedir(), env = process.
     "/home",
     "/users",
   ]);
-  const homeParent = path.dirname(resolvedHome);
-  if (homeParent && homeParent !== path.parse(homeParent).root) {
-    const base = path.basename(homeParent).toLowerCase();
-    if (base === "home" || base === "users") {
-      blocked.add(normDirKey(homeParent));
+  if (homeDir) {
+    const resolvedHome = path.resolve(homeDir);
+    if (norm === normDirKey(resolvedHome)) return true;
+    const homeParent = path.dirname(resolvedHome);
+    if (homeParent && homeParent !== path.parse(homeParent).root) {
+      const base = path.basename(homeParent).toLowerCase();
+      if (base === "home" || base === "users") {
+        blocked.add(normDirKey(homeParent));
+      }
     }
   }
   for (const key of ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]) {
@@ -108,20 +116,23 @@ function collectGitSummary(cwd, deadlineMs) {
 
     const rem2 = deadlineMs - Date.now();
     if (rem2 <= 25) {
-      return { branch, status: "status skipped (budget)", dirtyCount: 0 };
+      return { branch, status: "status skipped (budget)", dirtyCount: -1 };
     }
     const statusRes = spawnSync("git", ["-C", cwd, "status", "--short"], {
       encoding: "utf8",
       timeout: Math.min(GIT_TIMEOUT_MS, rem2),
       windowsHide: true,
     });
+    if (statusRes.status !== 0 || statusRes.error || statusRes.signal) {
+      return { branch, status: "status unavailable", dirtyCount: -1 };
+    }
     const dirty = String(statusRes.stdout || "")
       .split(/\r?\n/)
       .filter((ln) => ln.trim().length > 0);
     if (dirty.length === 0) {
       return { branch, status: "clean", dirtyCount: 0 };
     }
-    const shown = dirty.slice(0, 12);
+    const shown = dirty.slice(0, SNAPSHOT_LIMITS.maxDirtyLines);
     const extra = dirty.length - shown.length;
     const summary = shown.join("; ") + (extra > 0 ? ` (+${extra} more)` : "");
     return { branch, status: summary, dirtyCount: dirty.length };
@@ -150,7 +161,7 @@ function collectTree(cwd, budgetMs) {
 
   const visibleEntries = topEntries.filter((entry) => !SKIP_DIR_NAMES.has(entry.name));
   const deadlineMs = Date.now() + budgetMs;
-  const maxTop = 24;
+  const maxTop = SNAPSHOT_LIMITS.maxTopEntries;
   let shownTop = 0;
   for (const entry of visibleEntries) {
     if (shownTop > 0 && Date.now() > deadlineMs) {
@@ -175,10 +186,13 @@ function collectTree(cwd, budgetMs) {
         // ignore unreadable dir
       }
       const preview = children
-        .slice(0, 8)
+        .slice(0, SNAPSHOT_LIMITS.maxChildPreviews)
         .map((c) => (c.isDirectory() ? `${c.name}/` : c.name))
         .join(", ");
-      const extra = children.length > 8 ? `, +${children.length - 8}` : "";
+      const extra =
+        children.length > SNAPSHOT_LIMITS.maxChildPreviews
+          ? `, +${children.length - SNAPSHOT_LIMITS.maxChildPreviews}`
+          : "";
       lines.push(preview ? `${entry.name}/ (${preview}${extra})` : `${entry.name}/`);
     } else {
       lines.push(entry.name);
@@ -192,7 +206,10 @@ function collectEntrypoints(cwd) {
 
   const pkg = readJsonFileSafe(path.join(cwd, "package.json"));
   if (pkg && typeof pkg === "object") {
-    const scripts = pkg?.scripts && typeof pkg.scripts === "object" ? Object.keys(pkg.scripts).slice(0, 10) : [];
+    const scripts =
+      pkg?.scripts && typeof pkg.scripts === "object"
+        ? Object.keys(pkg.scripts).slice(0, SNAPSHOT_LIMITS.maxPkgScripts)
+        : [];
     if (scripts.length > 0) notes.push(`package.json scripts: ${scripts.join(", ")}`);
   }
 
@@ -214,7 +231,7 @@ function collectEntrypoints(cwd) {
         for (const ln of raw.split(/\r?\n/)) {
           const m = /^([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+[^:=]*)?:(?!=)/.exec(ln);
           if (m && !recipes.includes(m[1])) recipes.push(m[1]);
-          if (recipes.length >= 12) break;
+          if (recipes.length >= SNAPSHOT_LIMITS.maxJustRecipes) break;
         }
         if (recipes.length > 0) notes.push(`${jf} recipes: ${recipes.join(", ")}`);
       } catch {}
@@ -271,8 +288,15 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   }
 
   const text = truncateUtf8(parts.join("\n"), maxBytes);
+  const gitBadgeState = !git
+    ? ""
+    : git.dirtyCount < 0
+      ? git.status
+      : git.dirtyCount === 0
+        ? "clean"
+        : `${git.dirtyCount} changed`;
   const badge = git
-    ? `> **Workspace Snapshot:** \`${git.branch}\` (${git.dirtyCount === 0 ? "clean" : `${git.dirtyCount} changed`}) · ${entryCount} top entries · \`workflow-hygiene@${PLUGIN_VERSION}\``
+    ? `> **Workspace Snapshot:** \`${git.branch}\` (${gitBadgeState}) · ${entryCount} top entries · \`workflow-hygiene@${PLUGIN_VERSION}\``
     : `> **Workspace Snapshot:** ${entryCount} top entries · \`workflow-hygiene@${PLUGIN_VERSION}\``;
 
   return { text, badge };

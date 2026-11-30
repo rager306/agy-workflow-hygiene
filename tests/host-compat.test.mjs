@@ -10,7 +10,9 @@ import {
   isSubagentPayload,
   isSubagentTranscript,
   readJsonFileSafe,
+  readPluginManifest,
   readPluginVersion,
+  resolveDataDirs,
   resolveGeminiConfigDir,
   resolveGeminiHome,
   stripBom,
@@ -116,7 +118,23 @@ test("detectSurface, discoverBrainDirs, resolveGeminiConfigDir, and discoverBuil
 
     const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
     assert.equal(readPluginVersion(import.meta.url), manifestVer);
+    assert.equal(readPluginManifest(import.meta.url).name, "workflow-hygiene");
     assert.equal(readPluginVersion("not-a-file-url"), "unknown");
+
+    // P1 split-brain fix: hook PLUGIN_DATA and agent shell ANTIGRAVITY_APP_DATA_DIR resolve to the same directory
+    const expectedPluginData = path.join(path.resolve(appDataDir), "plugin_data", "workflow-hygiene");
+    assert.equal(resolveDataDirs({ PLUGIN_DATA: expectedPluginData }).baseDir, expectedPluginData);
+    assert.equal(resolveDataDirs({ ANTIGRAVITY_APP_DATA_DIR: appDataDir }).baseDir, expectedPluginData);
+    assert.equal(
+      resolveDataDirs({ AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "explicit"), PLUGIN_DATA: expectedPluginData })
+        .baseDir,
+      path.join(tmp, "explicit"),
+    );
+
+    // Single existing surface plugin_data directory is discovered when ANTIGRAVITY_APP_DATA_DIR is unset
+    const cliPluginData = path.join(customGemini, "antigravity-cli", "plugin_data", "workflow-hygiene");
+    fs.mkdirSync(cliPluginData, { recursive: true });
+    assert.equal(resolveDataDirs({ GEMINI_HOME: customGemini }, { homeDir: tmp }).baseDir, path.resolve(cliPluginData));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

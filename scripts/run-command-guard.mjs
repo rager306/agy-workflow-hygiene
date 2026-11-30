@@ -93,6 +93,36 @@ function extractOptionText(argsStr) {
   return tokens.join(" ");
 }
 
+function insertFlagBeforeDashDash(cmd, flag) {
+  let i = 0;
+  while (i < cmd.length) {
+    while (i < cmd.length && /\s/.test(cmd[i])) i += 1;
+    if (i >= cmd.length) break;
+    const tokStart = i;
+    let unquoted = "";
+    while (i < cmd.length && !/\s/.test(cmd[i])) {
+      if (cmd[i] === "'" || cmd[i] === '"') {
+        const quote = cmd[i];
+        i += 1;
+        while (i < cmd.length && cmd[i] !== quote) {
+          if (quote === '"' && cmd[i] === "\\" && i + 1 < cmd.length) i += 2;
+          else i += 1;
+        }
+        if (i < cmd.length) i += 1;
+      } else {
+        unquoted += cmd[i];
+        i += 1;
+      }
+    }
+    if (unquoted === "--") {
+      const before = cmd.slice(0, tokStart).trimEnd();
+      const after = cmd.slice(tokStart);
+      return `${before} ${flag} ${after}`;
+    }
+  }
+  return `${cmd} ${flag}`;
+}
+
 /**
  * Compute a safe, tool-native rewrite for a simple noisy command, or `null`
  * when the command should execute unmodified.
@@ -113,12 +143,12 @@ export function rewriteCommand(rawCmd, opts = {}) {
     }
   }
 
-  // 1. gh run watch -> append --compact
+  // 1. gh run watch -> insert --compact before `--` if present
   const ghWatchMatch = /^gh\s+run\s+watch(?:\s+(.*))?$/.exec(cmd);
   if (ghWatchMatch) {
     const optText = extractOptionText(ghWatchMatch[1] || "");
     if (!/(?:^|\s)(?:--compact|--help|-h)(?:\s|$)/.test(optText)) {
-      return { command: `${cmd} --compact`, reason: "gh_run_watch_compact" };
+      return { command: insertFlagBeforeDashDash(cmd, "--compact"), reason: "gh_run_watch_compact" };
     }
     return null;
   }
@@ -175,12 +205,12 @@ export function rewriteCommand(rawCmd, opts = {}) {
     return null;
   }
 
-  // 6. docker compose pull -> append -q
+  // 6. docker compose pull -> insert -q before `--` if present
   const dcPullMatch = /^docker\s+compose\s+pull(?:\s+(.*))?$/.exec(cmd);
   if (dcPullMatch) {
     const optText = extractOptionText(dcPullMatch[1] || "");
     if (!/(?:^|\s)(?:-q|--quiet|--help|-h)(?:\s|$)/.test(optText)) {
-      return { command: `${cmd} -q`, reason: "docker_compose_pull_quiet" };
+      return { command: insertFlagBeforeDashDash(cmd, "-q"), reason: "docker_compose_pull_quiet" };
     }
     return null;
   }
@@ -330,14 +360,20 @@ export function getGlobalHookStatus(opts = {}) {
   };
 }
 
-function parseManagerArgs(argv) {
+export function parseManagerArgs(argv) {
   let hooksPath = null;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--hooks-path" && i + 1 < argv.length) {
+    const arg = argv[i];
+    if (arg === "--hooks-path") {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith("-")) {
+        return { hooksPath: null, error: "Missing value for --hooks-path" };
+      }
       hooksPath = argv[++i];
+    } else {
+      return { hooksPath: null, error: `Unknown argument: ${arg}` };
     }
   }
-  return { hooksPath };
+  return { hooksPath, error: "" };
 }
 
 export function runCli(modeArg, restArgs = []) {
@@ -357,19 +393,18 @@ export function runCli(modeArg, restArgs = []) {
     }
   }
 
-  const { hooksPath } = parseManagerArgs(rest);
-  if (mode === "install") {
-    const res = installGlobalHook({ hooksPath, env: process.env });
-    process.stdout.write(`${JSON.stringify(res)}\n`);
-    return res.ok ? 0 : 1;
-  }
-  if (mode === "uninstall") {
-    const res = uninstallGlobalHook({ hooksPath, env: process.env });
-    process.stdout.write(`${JSON.stringify(res)}\n`);
-    return res.ok ? 0 : 1;
-  }
-  if (mode === "status") {
-    const res = getGlobalHookStatus({ hooksPath, env: process.env });
+  if (mode === "install" || mode === "uninstall" || mode === "status") {
+    const { hooksPath, error } = parseManagerArgs(rest);
+    if (error) {
+      process.stderr.write(`${error}\n`);
+      return 2;
+    }
+    const res =
+      mode === "install"
+        ? installGlobalHook({ hooksPath, env: process.env })
+        : mode === "uninstall"
+          ? uninstallGlobalHook({ hooksPath, env: process.env })
+          : getGlobalHookStatus({ hooksPath, env: process.env });
     process.stdout.write(`${JSON.stringify(res)}\n`);
     return res.ok ? 0 : 1;
   }
@@ -382,5 +417,9 @@ export function runCli(modeArg, restArgs = []) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(0);
+    throw err;
+  });
   process.exitCode = runCli();
 }
