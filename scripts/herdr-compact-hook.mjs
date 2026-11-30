@@ -25,11 +25,12 @@ import {
   isWslUncPath,
   readJsonFileSafe,
   resolveDataDirs,
+  sanitizeConvId,
   stripBom,
   writeFileAtomic,
 } from "./host-compat.mjs";
 
-export { isSubagentPayload, isSubagentTranscript };
+export { isSubagentPayload, isSubagentTranscript, sanitizeConvId };
 
 export const DEFAULT_THRESHOLD_STR = "360K";
 export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
@@ -107,11 +108,13 @@ export function parseTokenSpec(raw, baseWindow = DEFAULT_CONTEXT_WINDOW) {
 }
 
 export function resolveThreshold(env = process.env) {
-  const explicit = parseTokenSpec(env.AGY_HERDR_AUTO_COMPACT_THRESHOLD);
+  const customWin = parseTokenSpec(env.AGY_HERDR_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW);
+  const baseWindow = customWin && customWin > 0 ? customWin : DEFAULT_CONTEXT_WINDOW;
+  const explicit = parseTokenSpec(env.AGY_HERDR_AUTO_COMPACT_THRESHOLD, baseWindow);
   if (explicit !== null) return explicit;
 
-  const defaultVal = parseTokenSpec(DEFAULT_THRESHOLD_STR) ?? 360_000;
-  const override = parseTokenSpec(env.AGY_CLI_AUTO_COMPACT_OVERRIDE);
+  const defaultVal = parseTokenSpec(DEFAULT_THRESHOLD_STR, baseWindow) ?? 360_000;
+  const override = parseTokenSpec(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, baseWindow);
   if (override && override < defaultVal + 60_000) {
     return Math.max(160_000, override - 60_000);
   }
@@ -271,34 +274,49 @@ export function readTranscriptMetrics(transcriptPath, prevCursor = null) {
 }
 
 function loadConvState(stateDir, convId) {
-  const parsed = readJsonFileSafe(path.join(stateDir, `${convId}.json`));
+  const safe = sanitizeConvId(convId);
+  if (!safe) return {};
+  const parsed = readJsonFileSafe(path.join(stateDir, `${safe}.json`));
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
 }
 
 function saveConvState(stateDir, convId, state) {
+  const safe = sanitizeConvId(convId);
+  if (!safe) return;
   try {
-    writeFileAtomic(path.join(stateDir, `${convId}.json`), `${JSON.stringify(state, null, 2)}\n`);
+    writeFileAtomic(path.join(stateDir, `${safe}.json`), `${JSON.stringify(state, null, 2)}\n`);
   } catch {
     // fail open
   }
 }
 
-export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec = Date.now() / 1000) {
-  const reqPath = path.join(requestDir, `${convId}.json`);
+export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec = Date.now() / 1000, opts = {}) {
+  const safe = sanitizeConvId(convId);
+  if (!safe) return null;
+  const reqPath = path.join(requestDir, `${safe}.json`);
   if (!fs.existsSync(reqPath)) return null;
 
+  const deleteNow = opts.deleteNow !== false;
   const raw = readJsonFileSafe(reqPath);
-  try {
-    fs.rmSync(reqPath, { force: true });
-  } catch {}
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    try {
+      fs.rmSync(reqPath, { force: true });
+    } catch {}
+    return null;
+  }
   const requestedAt = Number(raw.requested_at || 0);
   if (requestedAt && nowSec - requestedAt > REQUEST_MAX_AGE_SECONDS) {
+    try {
+      fs.rmSync(reqPath, { force: true });
+    } catch {}
     logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} ignored expired compact request`);
     return null;
   }
   const reqPane = raw.pane_id;
   if (typeof reqPane === "string" && reqPane && reqPane !== paneId) {
+    try {
+      fs.rmSync(reqPath, { force: true });
+    } catch {}
     logLine(
       stateDir,
       "hook.log",
@@ -306,9 +324,14 @@ export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, now
     );
     return null;
   }
+  if (deleteNow) {
+    try {
+      fs.rmSync(reqPath, { force: true });
+    } catch {}
+  }
   let cmd = String(raw.command || "/compact").trim();
   if (!COMPACT_CMD_RE.test(cmd)) cmd = "/compact";
-  return { ...raw, command: cmd };
+  return { ...raw, command: cmd, _requestPath: reqPath };
 }
 
 export function collectGitLedger(cwd) {
@@ -403,7 +426,7 @@ export function handlePreInvocation(payload, env = process.env) {
   const injectSteps = [];
   let stateDirty = false;
 
-  if (!state.pre_invocation_seen) {
+  if (!state.pre_invocation_seen && metrics.saw_any) {
     state.pre_invocation_seen = true;
     stateDirty = true;
   }
@@ -523,17 +546,26 @@ export function handleStop(payload, env = process.env, opts = {}) {
     isCompactTurn &&
     (metrics.last_checkpoint_step <= metrics.last_user_step || metrics.planner_turns_since_checkpoint === 0)
   ) {
+    const safe = sanitizeConvId(convId);
+    if (safe) {
+      try {
+        fs.rmSync(path.join(requestDir, `${safe}.json`), { force: true });
+      } catch {}
+    }
     return {};
   }
 
   const nowSec = opts.nowSec ?? Date.now() / 1000;
-  const explicitReq = consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec);
+  // Peek without pre-deleting so detached dispatch failures (prompt_busy, wait_failed) do not silently lose the request
+  const explicitReq = consumeExplicitRequest(requestDir, stateDir, convId, paneId, nowSec, { deleteNow: false });
 
   let commandText;
   let reason;
+  let requestFile = "";
   if (explicitReq !== null) {
     commandText = explicitReq.command;
     reason = `agent-request(${explicitReq.reason || "explicit"})`;
+    requestFile = explicitReq._requestPath || "";
   } else {
     const threshold = resolveThreshold(env);
     const activeTokens = metrics.active_tokens;
@@ -573,6 +605,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
     commandText,
     "--reason",
     reason,
+    ...(requestFile ? ["--request-file", requestFile] : []),
   ];
 
   if (typeof opts.spawnDispatch === "function") {
@@ -626,6 +659,13 @@ function handleDispatch(argv, env = process.env) {
   const expectedUserStep = Number(args["expected-user-step"]);
   const commandText = args.command || "/compact";
   const reason = args.reason || "auto";
+  const requestFile = args["request-file"] || "";
+  const clearRequestFile = () => {
+    if (!requestFile) return;
+    try {
+      fs.rmSync(requestFile, { force: true });
+    } catch {}
+  };
 
   sleepMs(600);
 
@@ -696,15 +736,20 @@ function handleDispatch(argv, env = process.env) {
   const cachedState = loadConvState(stateDir, convId);
   const latest = readTranscriptMetrics(tpath, cachedState.transcript_cursor ?? null);
   if (latest.last_checkpoint_step !== expectedCkpt) {
+    clearRequestFile();
     logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} checkpoint_already_advanced`);
     return 0;
   }
   if (latest.last_user_step !== expectedUserStep) {
+    clearRequestFile();
     logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} newer_user_turn_detected`);
     return 0;
   }
 
   const promptRes = runHerdr(["agent", "prompt", paneId, commandText], 10_000, env);
+  if (promptRes.status === 0) {
+    clearRequestFile();
+  }
   logLine(
     stateDir,
     "dispatch.log",

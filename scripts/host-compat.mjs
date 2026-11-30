@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +36,8 @@ export function readJsonFileSafe(filePath) {
 export function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  const nonce = crypto.randomBytes(4).toString("hex");
+  const tmpPath = `${filePath}.tmp.${process.pid}.${nonce}`;
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
     fs.renameSync(tmpPath, filePath);
@@ -121,6 +123,14 @@ export function resolveDataDirs(env = process.env) {
     stateDir: path.join(base, "state"),
     requestDir: path.join(base, "requests"),
   };
+}
+
+export function sanitizeConvId(convId) {
+  const raw = String(convId || "").trim();
+  if (!raw || raw === "." || raw === ".." || /[/\\]/.test(raw) || raw.includes("..")) {
+    return "";
+  }
+  return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
 /**

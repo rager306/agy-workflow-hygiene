@@ -43,6 +43,11 @@ test("rewriteCommand applies conservative cross-platform allowlist rewrites and 
   assert.equal(rewriteCommand("git grep foo src/")?.command, "git grep -m 80 foo src/");
   assert.equal(rewriteCommand("grep -rn foo src/")?.command, "grep -m 80 -rn foo src/");
   assert.equal(rewriteCommand("docker compose pull")?.command, "docker compose pull -q");
+  assert.equal(rewriteCommand('rg "foo -c bar" src/')?.command, 'rg --max-count 80 "foo -c bar" src/');
+  assert.equal(rewriteCommand('rg --glob="foo -c bar" src/')?.command, 'rg --max-count 80 --glob="foo -c bar" src/');
+  assert.equal(rewriteCommand('rg -e"foo -c bar" src/')?.command, 'rg --max-count 80 -e"foo -c bar" src/');
+  assert.equal(rewriteCommand("grep 'opt -l' file.txt")?.command, "grep -m 80 'opt -l' file.txt");
+  assert.equal(rewriteCommand("rg -- -c src/")?.command, "rg --max-count 80 -- -c src/");
 
   // Already-bounded or unrelated commands stay untouched
   assert.equal(rewriteCommand("gh run watch 12345 --compact"), null);
