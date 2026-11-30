@@ -9,6 +9,7 @@ import {
   findDuplicateSkills,
   findTranscripts,
   formatReport,
+  isChainedShellCmd,
   scanMcpConfig,
   scanSkillInventory,
 } from "../skills/token-audit/scripts/audit-sessions.mjs";
@@ -478,6 +479,13 @@ test("auditTranscriptFiles splits chained vs genuine single-tool turns, counts s
     assert.equal(report.singleToolTurns, 4);
     assert.equal(report.singleChainedCmdTurns, 1);
     assert.equal(report.genuineSingleToolTurns, 3);
+    assert.equal(report.singleCmdKinds.get("git"), undefined, "chained R5 git command must not enter singleCmdKinds");
+    assert.equal(report.singleCmdKinds.get("test_runner"), 1);
+    assert.equal(report.singleCmdKinds.get("inline_script"), 1);
+    assert.equal(report.singleUncachedIn, 164_000, "chained R5 turn tokens must not inflate genuine singleUncachedIn");
+    assert.equal(isChainedShellCmd('rg "foo|bar" src/'), false);
+    assert.equal(isChainedShellCmd("rg 'a;b' src/"), false);
+    assert.equal(isChainedShellCmd("rg foo src/ | head -n 20"), true);
     assert.equal(report.singleStreaksGe3, 1);
     assert.equal(report.maxSingleStreak, 3);
     assert.equal(report.readTotal, 1);
