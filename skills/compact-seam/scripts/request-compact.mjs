@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  attachStdoutEpipeHandler,
   resolveConversationId,
   resolveDataDirs,
   sanitizeConvId,
@@ -21,14 +22,24 @@ export function runRequestCompact(argv, env = process.env) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--continue" && i + 1 < argv.length) {
-      continueMsg = argv[i + 1];
-      i += 1;
-    } else if (arg === "--reason" && i + 1 < argv.length) {
-      reason = argv[i + 1];
-      i += 1;
+    if (arg === "--help" || arg === "-h") {
+      return {
+        code: 0,
+        stdout:
+          "Usage: node request-compact.mjs [--continue <msg>] [--reason <label>] [--cancel]\n" +
+          "Schedules or cancels a deferred native /compact inside a Herdr-managed pane.\n",
+      };
+    }
+    if (arg === "--continue") {
+      if (i + 1 >= argv.length) return { code: 2, stderr: "error: missing value for --continue\n" };
+      continueMsg = argv[++i];
+    } else if (arg === "--reason") {
+      if (i + 1 >= argv.length) return { code: 2, stderr: "error: missing value for --reason\n" };
+      reason = argv[++i];
     } else if (arg === "--cancel") {
       cancel = true;
+    } else {
+      return { code: 2, stderr: `error: unknown argument: ${arg}\n` };
     }
   }
 
@@ -85,6 +96,7 @@ export function runRequestCompact(argv, env = process.env) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  attachStdoutEpipeHandler();
   const res = runRequestCompact(process.argv.slice(2), process.env);
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);

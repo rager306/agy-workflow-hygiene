@@ -28,6 +28,7 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`).
    - `--brain-dir PATH`: override transcript root explicitly.
    - `--conversation ID`: audit a single conversation ID (also reports Q1–Q4 `avg cache_read/turn` quartiles and checkpoint count).
+   - `--root-only`: exclude spawned subagent conversations from aggregate metrics.
    - `--no-skill-check`: skip scanning skill directories for duplicates and Turn-1 skill footprint.
    - `--no-mcp-check`: skip scanning global `mcp_config.json` for unused enabled MCP servers.
 

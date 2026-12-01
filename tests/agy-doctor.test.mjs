@@ -102,6 +102,35 @@ test("anti-amnesia post-compaction ledger injects pinned invariants, pre-checkpo
     assert.deepEqual(pre.editedFiles, ["src/auth.mjs"]);
     assert.equal(pre.lastCheck, "Auth unit tests: passed");
 
+    // Live Antigravity schema: tc.args with JSON-encoded strings + FIFO GENERIC (no tc.id / tool_call_id)
+    const liveTp = path.join(tmp, "live-transcript.jsonl");
+    const liveRows = [
+      { type: "USER_INPUT", step_index: 1, content: "edit and test" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify(path.join(ws, "src/auth.mjs")) } },
+          { name: "edit_file", args: { Path: JSON.stringify(path.join(ws, "src/auth.mjs")) } },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: JSON.stringify("node --test tests/auth.test.mjs"),
+              toolSummary: JSON.stringify("Live FIFO tests"),
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", step_index: 3, content: "Showing lines 1-10 of 10" },
+      { type: "GENERIC", step_index: 4, content: "Made 1 replacement" },
+      { type: "GENERIC", step_index: 5, content: "Command exited with code 0." },
+      { type: "CHECKPOINT", step_index: 6, content: "compacted" },
+    ];
+    fs.writeFileSync(liveTp, `${liveRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+    const livePre = extractPreCheckpointContext(liveTp, 6, ws);
+    assert.deepEqual(livePre.editedFiles, ["src/auth.mjs"]);
+    assert.equal(livePre.lastCheck, "Live FIFO tests: passed");
+
     const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") };
     const out = handlePreInvocation(
       { conversationId: "conv-amnesia-1", transcriptPath: tpath, workspacePaths: [ws] },
@@ -172,6 +201,30 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     assert.equal(codes.has("hook-nonportable-shell"), true);
     assert.equal(codes.has("mcp-turn1-footprint"), true);
     assert.ok(report.summary.counts.ERROR >= 2);
+
+    // Disabled plugins in config.json must be excluded, and agy-dream SessionStart must NOT trigger snapshot conflict
+    fs.mkdirSync(path.join(cfgDir, "plugins", "agy-dream"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "agy-dream", "plugin.json"),
+      JSON.stringify({ name: "agy-dream", version: "1.2.1" }),
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "agy-dream", "hooks.json"),
+      JSON.stringify({
+        "agy-dream-lifecycle": {
+          SessionStart: [{ type: "command", command: "node -e \"m.runCli('session-start')\"" }],
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "config.json"),
+      JSON.stringify({ plugins: { "demo-plugin": { enabled: false } } }),
+    );
+    const cleanReport = runDoctor({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp, workspace: ws });
+    const cleanCodes = new Set(cleanReport.findings.map((f) => f.code));
+    assert.equal(cleanCodes.has("custom-agent-4x-quota"), false, "Disabled plugin agents must be skipped");
+    assert.equal(cleanCodes.has("duplicate-plugin"), false, "Disabled duplicate plugin must be skipped");
+    assert.equal(cleanCodes.has("multiple-session-start-snapshots"), false, "agy-dream SessionStart is not a snapshot");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

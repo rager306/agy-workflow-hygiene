@@ -146,6 +146,43 @@ test("PostInvocation opt-in verification gate nudges at most once per edit epoch
       { type: "PLANNER_RESPONSE", step_index: 5, response: "done" },
     ];
     assert.equal(analyzeRecentTrajectory(fakeVerifyRows).unverifiedSourceEdit, true);
+
+    // Live Antigravity transcript.jsonl schema: `tc.args` with JSON-encoded string values (no `tc.arguments`)
+    const liveDistinctReads = [
+      { type: "USER_INPUT", step_index: 1, content: "inspect repo" },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        type: "PLANNER_RESPONSE",
+        step_index: 2 + i,
+        tool_calls: [{ name: "read_file", args: { Path: JSON.stringify(`/repo/file-${i}.mjs`) } }],
+      })),
+    ];
+    assert.equal(
+      analyzeRecentTrajectory(liveDistinctReads).repeatCount,
+      1,
+      "Distinct live tc.args calls must NOT collide and trigger false loop termination",
+    );
+
+    const liveUnverifiedEdit = [
+      { type: "USER_INPUT", step_index: 1, content: "patch" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        tool_calls: [{ name: "edit_file", args: { Path: JSON.stringify("/repo/app.mjs"), Target: '"a"' } }],
+      },
+      { type: "PLANNER_RESPONSE", step_index: 3, response: "Done" },
+    ];
+    assert.equal(analyzeRecentTrajectory(liveUnverifiedEdit).unverifiedSourceEdit, true);
+
+    const liveVerifiedEdit = [
+      ...liveUnverifiedEdit.slice(0, 2),
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("node --test tests/*.test.mjs") } }],
+      },
+      { type: "PLANNER_RESPONSE", step_index: 4, response: "Passed" },
+    ];
+    assert.equal(analyzeRecentTrajectory(liveVerifiedEdit).unverifiedSourceEdit, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -22,15 +22,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  EDIT_TOOLS,
   isSubagentPayload,
   isSubagentTranscript,
   isWslUncPath,
+  parseTranscriptToolArgs,
   readJsonFileSafe,
   readPluginVersion,
   resolveDataDirs,
   resolveSharedSessionId,
   sanitizeConvId,
   stripBom,
+  VERIFY_CMD_RE,
   writeFileAtomic,
 } from "./host-compat.mjs";
 
@@ -39,14 +42,6 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 export const DEFAULT_NUDGE_THRESHOLD = 5;
 export const DEFAULT_TERMINATE_THRESHOLD = 8;
 export const GUARD_TAIL_BYTES = 128 * 1024;
-
-const EDIT_TOOLS = new Set([
-  "edit_file",
-  "write_file",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "write_to_file",
-]);
 
 const SOURCE_CODE_EXTS = new Set([
   ".js",
@@ -71,9 +66,6 @@ const SOURCE_CODE_EXTS = new Set([
   ".ps1",
   ".sql",
 ]);
-
-const VERIFY_CMD_RE =
-  /\b(?:pytest|vitest|jest|mocha|ctest|cargo\s+(?:test|nextest|check|clippy|fmt)|biome\s+(?:ci|check)|eslint|tsc|mypy|ruff|(?:npm|pnpm|yarn|bun|go|dotnet)\s+test|(?:npm|pnpm|yarn)\s+run\s+(?:test|lint|check|build)|node\s+--test|leak-check|plugin\s+validate|make\s+(?:test|check))\b/i;
 
 function parsePositiveInt(raw, fallback, min = 2) {
   if (raw == null || String(raw).trim() === "") return fallback;
@@ -140,23 +132,10 @@ function readTailEvents(transcriptPath, maxBytes = GUARD_TAIL_BYTES) {
   }
 }
 
-function parseToolArgs(rawArgs) {
-  if (rawArgs && typeof rawArgs === "object") return rawArgs;
-  if (typeof rawArgs === "string" && rawArgs.trim()) {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  return {};
-}
-
 function toolCallSignature(tc) {
   const name = String(tc?.name || "").trim();
   if (!name) return "";
-  const args = parseToolArgs(tc?.arguments);
+  const args = parseTranscriptToolArgs(tc);
   const keyObj = {};
   for (const k of Object.keys(args).sort()) {
     keyObj[k] = args[k];
@@ -168,7 +147,7 @@ function toolCallSignature(tc) {
 function isSourceEditCall(tc) {
   const name = String(tc?.name || "");
   if (!EDIT_TOOLS.has(name)) return false;
-  const args = parseToolArgs(tc?.arguments);
+  const args = parseTranscriptToolArgs(tc);
   const target = String(args?.Path || args?.TargetFile || args?.path || "").trim();
   if (!target) return false;
   const ext = path.extname(target).toLowerCase();
@@ -177,7 +156,7 @@ function isSourceEditCall(tc) {
 
 function isVerifyCommandCall(tc) {
   if (String(tc?.name || "") !== "run_command") return false;
-  const args = parseToolArgs(tc?.arguments);
+  const args = parseTranscriptToolArgs(tc);
   const cmd = String(args?.CommandLine || args?.command || "").trim();
   return Boolean(cmd && VERIFY_CMD_RE.test(cmd));
 }
@@ -268,7 +247,10 @@ export function analyzeRecentTrajectory(events) {
 function isVerifyGateEnabled(payload, env) {
   if (isDisabledEnv(env.AGY_VERIFY_GATE)) return false;
   if (isEnabledEnv(env.AGY_VERIFY_GATE)) return true;
-  const workspaces = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
+  const workspaces = [
+    ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+    ...(typeof payload?.cwd === "string" ? [payload.cwd] : []),
+  ];
   for (const ws of workspaces) {
     if (typeof ws !== "string" || !ws.trim() || isWslUncPath(ws.trim())) continue;
     try {

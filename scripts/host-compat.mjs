@@ -142,8 +142,94 @@ export function attachStdoutEpipeHandler() {
 }
 
 /**
+ * Shared Antigravity transcript tool sets & parser.
+ * Live Antigravity `transcript.jsonl` stores `PLANNER_RESPONSE.tool_calls[]` as
+ * `{ name, args }` where values inside `args` are JSON-encoded strings
+ * (e.g., `{"Path":"\"/repo/a.mjs\""}`). Legacy/synthetic fixtures may use `arguments`.
+ */
+export const EDIT_TOOLS = new Set([
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+]);
+
+export const VERIFY_CMD_RE =
+  /\b(?:pytest|vitest|jest|mocha|ctest|cargo\s+(?:test|nextest|check|clippy|fmt)|biome\s+(?:ci|check)|eslint|tsc|mypy|ruff|(?:npm|pnpm|yarn|bun|go|dotnet)\s+test|(?:npm|pnpm|yarn)\s+run\s+(?:test|lint|check|build)|node\s+--test|leak-check|plugin\s+validate|make\s+(?:test|check))\b/i;
+
+function unwrapTranscriptArgValue(val) {
+  if (typeof val !== "string") return val;
+  const trimmed = val.trim();
+  if (!trimmed) return val;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+    trimmed === "true" ||
+    trimmed === "false" ||
+    trimmed === "null" ||
+    /^-?\d+(?:\.\d+)?$/.test(trimmed)
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+/**
+ * Parse tool-call arguments from a `PLANNER_RESPONSE.tool_calls[]` item,
+ * handling live Antigravity `tc.args` (with JSON-encoded string values) as well
+ * as legacy `tc.arguments` objects or JSON strings.
+ * @param {any} tc
+ * @returns {Record<string, any>}
+ */
+export function parseTranscriptToolArgs(tc) {
+  let raw = tc?.args ?? tc?.arguments;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    out[k] = unwrapTranscriptArgValue(v);
+  }
+  return out;
+}
+
+/**
+ * Read disabled plugin names from `<GEMINI_HOME>/config/config.json` (if present).
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {Set<string>}
+ */
+export function readDisabledPluginNames(opts = {}) {
+  const disabled = new Set();
+  const cfg = readJsonFileSafe(path.join(resolveGeminiConfigDir(opts), "config.json"));
+  if (cfg?.plugins && typeof cfg.plugins === "object") {
+    for (const [name, entry] of Object.entries(cfg.plugins)) {
+      if (entry === false || entry?.enabled === false || entry?.disabled === true) {
+        disabled.add(name);
+      }
+    }
+  }
+  if (Array.isArray(cfg?.disabledPlugins)) {
+    for (const name of cfg.disabledPlugins) {
+      if (typeof name === "string" && name.trim()) disabled.add(name.trim());
+    }
+  }
+  return disabled;
+}
+
+/**
  * Check whether another Antigravity plugin (by manifest folder name) is installed
- * globally or in any of the active workspace `.agents/plugins/` directories.
+ * and enabled globally or in any active workspace `.agents/plugins/` directory.
  * @param {string} pluginName
  * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string, workspacePaths?: string[] }} [opts]
  * @returns {boolean}
@@ -154,7 +240,16 @@ export function isPluginInstalled(pluginName, opts = {}) {
   if (!clean || /[/\\]/.test(clean) || clean === "." || clean === "..") return false;
   const env = opts.env ?? process.env;
   const homeDir = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
-  const candidates = [path.join(resolveGeminiConfigDir({ env, homeDir }), "plugins", clean, "plugin.json")];
+  const disabledNames = readDisabledPluginNames({ env, homeDir });
+  if (disabledNames.has(clean)) return false;
+
+  const geminiHome = resolveGeminiHome({ env, homeDir });
+  const candidates = [
+    path.join(resolveGeminiConfigDir({ env, homeDir }), "plugins", clean, "plugin.json"),
+    path.join(geminiHome, "antigravity-cli", "plugins", clean, "plugin.json"),
+    path.join(geminiHome, "antigravity-ide", "plugins", clean, "plugin.json"),
+    path.join(geminiHome, "antigravity", "plugins", clean, "plugin.json"),
+  ];
   if (Array.isArray(opts.workspacePaths)) {
     for (const ws of opts.workspacePaths) {
       if (typeof ws === "string" && ws.trim() && !isWslUncPath(ws.trim())) {
@@ -163,10 +258,10 @@ export function isPluginInstalled(pluginName, opts = {}) {
     }
   }
   for (const cand of candidates) {
-    try {
-      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return true;
-    } catch {
-      // ignore unreadable probe
+    const manifest = readJsonFileSafe(cand);
+    if (manifest && typeof manifest === "object" && manifest.disabled !== true && manifest.enabled !== false) {
+      const mName = typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : clean;
+      if (!disabledNames.has(mName)) return true;
     }
   }
   return false;

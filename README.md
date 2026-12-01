@@ -1,6 +1,6 @@
 # Workflow Hygiene (`agy-workflow-hygiene`)
 
-Token-efficiency rules (`R1–R8`), 1× default-agent quota guard, cross-platform post-compaction workspace ledger, Herdr clean-boundary auto-compact hook, and multi-surface session auditor for **Google Antigravity** (Ubuntu CLI `agy`, Windows IDE / App, and Windows + Ubuntu WSL).
+Token-efficiency rules (`R1–R8`), 1× default-agent quota guard, fast `SessionStart` workspace snapshot (with automatic `agy-fast` deduplication), anti-amnesia post-compaction ledger with pinned invariants, live `PostInvocation` loop circuit breaker & opt-in verification gate, Herdr clean-boundary auto-compact hook, `/agy-doctor` environment auditor, and multi-surface session auditor for **Google Antigravity** (Ubuntu CLI `agy`, Windows IDE / App, and Windows + Ubuntu WSL).
 
 Zero runtime dependencies. Pure Node.js ESM (`>= 20`), zero custom `agents/*.md` (100% 1× standard quota).
 
@@ -9,41 +9,40 @@ Zero runtime dependencies. Pure Node.js ESM (`>= 20`), zero custom `agents/*.md`
 | Component | Path | Purpose |
 | --- | --- | --- |
 | **Always-on Rules** | `rules/AGENTS.md` | `R1–R8`: reactive wakeup, bounded CLI output, two-stage verification, allowlisted `read_file` + snapshot-first reads, batching, code-graph first, compaction thresholds, and **R8 1× quota + `>150K` image cache guard**. |
-| **Lifecycle Hooks** | `hooks.json` → `scripts/session-start-snapshot.mjs` + `scripts/herdr-compact-hook.mjs` | `SessionStart`: fast `<=1.5 KiB` workspace snapshot (git branch/status, 2-level tree, entrypoints; 250ms Linux / 600ms Windows budget). `PreInvocation`: incremental-cursor Post-Compaction Git Ledger (including mid-turn auto-compactions and `/compact <continue>`), once-per-checkpoint soft `360K` boundary signal, and 85% TUI Context Guard in Herdr. `Stop`: clean-boundary `/compact` dispatch in Herdr (instant no-op outside Herdr / on Windows). Default install registers **zero** `PreToolUse` hooks (`0 ms` on `run_command`). |
-| **Opt-In Command Guard** | `scripts/run-command-guard.mjs` | Zero-latency by default; opt-in global `PreToolUse` (`matcher: "run_command"`) conservative allowlist rewriter (`gh run watch --compact`, `cargo deny -L error`, `rg --max-count 80`, `grep -m 80`, `docker compose pull -q`) plus double-opt-in `rtk` delegation (`AGY_WORKFLOW_HYGIENE_RTK=1`). Installed into update-safe `~/.gemini/config/hooks.json` via `install` / `uninstall` / `status`. |
-| **Skill: `token-audit`** | `skills/token-audit/` | Cross-platform transcript auditor across CLI (`antigravity-cli`), IDE (`antigravity-ide`), and Desktop App (`antigravity`) brain dirs, including Root vs. Subagent spend & model mix, Turn-1 baseline, Turn-1 skill & global MCP footprint, chained vs. genuine unbatched single-tool turns + passive streak telemetry, non-checkpoint cache-drop cause attribution, full-path repeated `read_file`/`view_file` reads, expanded command classification (`test_runner`, `inline_script`), duplicate-skill detection, Prompt Cache Hit Rate, est. billable quota-equivalent (`1:0.1:5`), `>150K` image reads, and R8 4× custom-agent detection. |
-| **Skill: `compact-seam`** | `skills/compact-seam/` | Schedules deferred `/compact` or `/compact <next step>` at a clean milestone seam inside Herdr. |
+| **Lifecycle Hooks** | `hooks.json` → `scripts/session-start-snapshot.mjs`, `scripts/herdr-compact-hook.mjs`, `scripts/post-invocation-guard.mjs` | `SessionStart`: fast `<=1.5 KiB` workspace snapshot (git branch/status, 2-level tree, entrypoints; auto-skips if enabled `agy-fast` is installed unless forced). `PreInvocation`: incremental-cursor Post-Compaction Ledger with pinned invariants (`.agy-invariants.md` / `AGENTS.md`), pre-checkpoint edited file list, last verification status, soft `360K` boundary signal, and 85% Herdr TUI Context Guard. `PostInvocation`: state-gated loop circuit breaker (1 nudge at 5×, terminate at 8×) and opt-in bounded post-write verification gate (`max 1` `force_continue` per edit epoch). `Stop`: clean-boundary `/compact` dispatch in Herdr. Default install registers **zero** `PreToolUse` hooks (`0 ms` on `run_command`). |
+| **Opt-In Command Guard** | `scripts/run-command-guard.mjs` | Zero-latency by default; opt-in global `PreToolUse` (`matcher: "run_command"`) conservative allowlist rewriter (`gh run watch --compact`, `cargo deny -L error`, `rg --max-count 80`, `grep -m 80`, `docker compose pull -q`) always emitting explicit `{"decision":"allow"}` + optional double-opt-in `rtk` delegation (`AGY_WORKFLOW_HYGIENE_RTK=1`). |
+| **Skill: `agy-doctor`** | `skills/agy-doctor/` | Offline Antigravity environment diagnostics: detects 4× custom-agent quota traps (`#1890`), `20,000`-token `defaultRulesBudget` exhaustion (`#202731`), duplicate plugin roots (`#1937`), `PreToolUse` `{}` deny bugs, non-portable hook commands, and MCP Turn-1 schema bloat. |
+| **Skill: `token-audit`** | `skills/token-audit/` | Cross-platform transcript auditor across CLI (`antigravity-cli`), IDE (`antigravity-ide`), and Desktop App (`antigravity`) brain dirs, including Root vs. Subagent spend, Turn-1 baseline & MCP footprint, genuine single-tool turns, non-checkpoint cache-break culprits, bounded-autonomy loop signals, `spill_rereads`, `>150K` image reads, and 4× custom-agent detection. |
+| **Skill: `compact-seam`** | `skills/compact-seam/` | Schedules or cancels deferred `/compact` or `/compact <next step>` at a clean milestone seam inside Herdr. |
 
 ## Install & Update
 
 No manual `git clone` required. Re-running `agy plugin install` atomically updates to the latest commit while preserving your `enabled/disabled` state.
 
-### Ubuntu CLI (`agy`) and Ubuntu WSL
-
 ```bash
 agy plugin install https://github.com/rager306/agy-workflow-hygiene
 ```
 
-### Windows (PowerShell — Antigravity CLI, App & IDE)
-
-```powershell
-agy plugin install https://github.com/rager306/agy-workflow-hygiene
-```
-
-> **Windows IDE + Remote-WSL note:** Windows (`%USERPROFILE%\.gemini\config\plugins\`) and Ubuntu WSL (`~/.gemini/config/plugins/`) have separate home directories. Run `agy plugin install` once in Windows PowerShell (for native Windows IDE/App) and once inside Ubuntu WSL (for Remote-WSL / CLI sessions).
+> **Windows IDE + Remote-WSL note:** Windows (`%USERPROFILE%\.gemini\config\plugins\`) and Ubuntu WSL (`~/.gemini/config/plugins/`) have separate home directories. Run `agy plugin install` once in Windows PowerShell and once inside Ubuntu WSL; never symlink across `/mnt/c/`.
 
 ## Configuration
 
 | Environment Variable | Default | Effect |
 | --- | --- | --- |
 | `AGY_HERDR_AUTO_COMPACT_THRESHOLD` | `360K` | Token threshold for clean-boundary `/compact` inside Herdr (`0` or `off` disables threshold mode; supports `K`, `M`, `%`). |
-| `AGY_WORKFLOW_HYGIENE_SNAPSHOT` | `on` | Set to `0` or `off` to disable the `SessionStart` workspace snapshot hook. |
-| `AGY_WORKFLOW_HYGIENE_DATA_DIR` | `PLUGIN_DATA` or OS temp dir | Overrides state/request directory for hooks. |
-| `AGY_WORKFLOW_HYGIENE_RTK` | `off` | Set to `1` (with opt-in `run-command-guard.mjs install`) to delegate safe non-chained commands to an existing `rtk` binary on `PATH` (never bundled; fails open). |
+| `AGY_HERDR_CONTEXT_WINDOW` | `1048576` | Overrides context window size used to clamp default thresholds and mid-turn limits. |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `512K` | Informs soft-boundary messages of a custom mid-turn compaction limit. |
+| `AGY_WORKFLOW_HYGIENE_SNAPSHOT` | `on` | `0`/`off` disables `SessionStart` snapshot; `force` emits snapshot even when `agy-fast` is enabled. |
+| `AGY_LOOP_GUARD` | `on` | Set to `0`/`off` to disable the `PostInvocation` loop circuit breaker. |
+| `AGY_LOOP_NUDGE_THRESHOLD` / `AGY_LOOP_TERMINATE_THRESHOLD` | `5` / `8` | Consecutive identical tool-call thresholds for 1-shot recovery nudge and automatic termination. |
+| `AGY_VERIFY_GATE` | `off` | Set to `1` (or create `.agy-verify-gate` in workspace root) to enable the bounded `PostInvocation` post-write verification gate (`max 1` nudge per edit epoch). |
+| `AGY_WORKFLOW_HYGIENE_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Overrides writable state/request directory for hooks. |
+| `AGY_WORKFLOW_HYGIENE_RTK` | `off` | Set to `1` (with opt-in `run-command-guard.mjs install`) to delegate safe non-chained commands to an existing `rtk` binary on `PATH`. |
+
+### Pinned Invariants Across Compactions
+Place project-wide hard rules in `.agy-invariants.md` (or a `## Invariants` section / `NEVER`/`MUST NOT` bullets in `AGENTS.md`). After any compaction `CHECKPOINT`, `PreInvocation` injects up to `1.2 KB` of pinned invariants along with git status, recently edited files, and the latest pre-checkpoint check result once per checkpoint.
 
 ### Opt-In `PreToolUse` Command Guard (Optional)
-
-Default installations register zero `PreToolUse` hooks (`0 ms` overhead on `run_command`). To opt into conservative noisy-command rewriting inside your update-safe global `~/.gemini/config/hooks.json`:
 
 ```bash
 node ~/.gemini/config/plugins/workflow-hygiene/scripts/run-command-guard.mjs install
@@ -51,7 +50,7 @@ node ~/.gemini/config/plugins/workflow-hygiene/scripts/run-command-guard.mjs sta
 node ~/.gemini/config/plugins/workflow-hygiene/scripts/run-command-guard.mjs uninstall
 ```
 
-Host-local rule overrides belong in `~/.gemini/config/AGENTS.md` (standalone) or `~/.gemini/config/rules/*.md` (with `trigger: always_on` frontmatter) so they survive `agy plugin install` updates.
+Host-local rule overrides belong in `~/.gemini/config/AGENTS.md` or `~/.gemini/config/rules/*.md` (with `trigger: always_on` frontmatter) so they survive `agy plugin install` updates.
 
 ## Development & Verification
 

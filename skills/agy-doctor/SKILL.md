@@ -1,6 +1,7 @@
 ---
 name: agy-doctor
 description: Offline environment diagnostics for Google Antigravity (CLI, IDE, App, WSL): checks 4x custom-agent quota traps, 20K defaultRulesBudget usage, duplicate plugin installs, PreToolUse empty-object deny bugs, non-portable hook commands, and MCP Turn-1 schema bloat. Use when the user asks to diagnose Antigravity setup, plugins, hooks, quota leaks, or Turn-1 context bloat.
+compatibility: Zero-dependency Node.js >= 20 ESM. Works on Ubuntu CLI, Windows Antigravity IDE/App, and WSL.
 ---
 
 # AGY Environment Doctor (`/agy-doctor`)
@@ -18,6 +19,8 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
 5. **MCP Turn-1 Footprint**: Counts enabled MCP servers in `mcp_config.json` and cached tool schemas under `<appDataDir>/mcp/`.
 
 ## Run
+
+Locate `<plugin-root>` (`~/.gemini/config/plugins/workflow-hygiene` on Linux/WSL, `%USERPROFILE%\.gemini\config\plugins\workflow-hygiene` on Windows, or `.agents/plugins/workflow-hygiene` when installed workspace-locally), then run:
 
 ```bash
 node <plugin-root>/skills/agy-doctor/scripts/doctor.mjs --workspace "$(pwd)"

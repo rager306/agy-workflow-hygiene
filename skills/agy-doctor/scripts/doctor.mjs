@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   attachStdoutEpipeHandler,
+  readDisabledPluginNames,
   readJsonFileSafe,
   readPluginVersion,
   resolveGeminiConfigDir,
@@ -45,7 +46,7 @@ function listMdFiles(dir) {
   return out.sort();
 }
 
-function listPluginDirs(rootDir) {
+function listPluginDirs(rootDir, disabledNames = new Set()) {
   if (!rootDir || !fs.existsSync(rootDir)) return [];
   const out = [];
   try {
@@ -54,8 +55,11 @@ function listPluginDirs(rootDir) {
       const full = path.join(rootDir, ent.name);
       const manifest = readJsonFileSafe(path.join(full, "plugin.json"));
       if (manifest && typeof manifest === "object") {
+        if (manifest.disabled === true || manifest.enabled === false) continue;
+        const name = typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : ent.name;
+        if (disabledNames.has(name) || disabledNames.has(ent.name)) continue;
         out.push({
-          name: typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : ent.name,
+          name,
           version: typeof manifest.version === "string" ? manifest.version.trim() : "unknown",
           dir: full,
         });
@@ -110,7 +114,11 @@ function auditHooksFile(filePath, findings) {
         });
       }
     }
-    if (eventName === "SessionStart" && /session[-_]start|snapshot/i.test(cmd)) {
+    if (
+      eventName === "SessionStart" &&
+      /(?:session[-_]start[-_]snapshot|workspace[-_]?snapshot|agy[-_]fast)/i.test(cmd) &&
+      !/dream-hook/i.test(cmd)
+    ) {
       hasSessionStartSnapshot = true;
     }
   };
@@ -160,10 +168,11 @@ export function runDoctor(opts = {}) {
     pluginRoots.push(path.join(workspace, ".agents", "plugins"));
   }
 
+  const disabledNames = readDisabledPluginNames({ env, homeDir });
   const pluginsByName = new Map();
   const allPlugins = [];
   for (const root of pluginRoots) {
-    for (const pl of listPluginDirs(root)) {
+    for (const pl of listPluginDirs(root, disabledNames)) {
       allPlugins.push(pl);
       const list = pluginsByName.get(pl.name) || [];
       list.push(pl.dir);
@@ -283,8 +292,8 @@ export function runDoctor(opts = {}) {
 
   // 5. MCP Turn-1 footprint audit (deduplicated across CLI/IDE/App surfaces)
   const mcpCfgPath = path.join(configDir, "mcp_config.json");
-  const hasMcpConfig = fs.existsSync(mcpCfgPath);
   const mcpCfg = readJsonFileSafe(mcpCfgPath);
+  const hasMcpConfig = Boolean(mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object");
   const enabledServers = [];
   if (mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object") {
     for (const [name, cfg] of Object.entries(mcpCfg.mcpServers)) {
@@ -294,8 +303,14 @@ export function runDoctor(opts = {}) {
     }
   }
   const uniqueSchemas = new Set();
+  const mcpRoots = new Set();
+  if (env.ANTIGRAVITY_APP_DATA_DIR) {
+    mcpRoots.add(path.join(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR), "mcp"));
+  }
   for (const surf of ["antigravity-cli", "antigravity-ide", "antigravity"]) {
-    const mcpDir = path.join(geminiHome, surf, "mcp");
+    mcpRoots.add(path.join(geminiHome, surf, "mcp"));
+  }
+  for (const mcpDir of mcpRoots) {
     if (!fs.existsSync(mcpDir)) continue;
     try {
       for (const srv of fs.readdirSync(mcpDir, { withFileTypes: true })) {

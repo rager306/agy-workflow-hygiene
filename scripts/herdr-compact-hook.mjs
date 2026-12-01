@@ -20,14 +20,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  EDIT_TOOLS,
   isSubagentPayload,
   isSubagentTranscript,
   isWslUncPath,
+  parseTranscriptToolArgs,
   readJsonFileSafe,
   readPluginVersion,
   resolveDataDirs,
   sanitizeConvId,
   stripBom,
+  VERIFY_CMD_RE,
   writeFileAtomic,
 } from "./host-compat.mjs";
 
@@ -361,15 +364,6 @@ export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, now
 
 const INVARIANT_HEADING_RE = /^#{1,3}\s+.*(?:invariant|hard\s+rule|never|constraint)/i;
 const NEGATIVE_BULLET_RE = /\b(?:never|do\s+not|don't|must\s+not|hard\s+rule|forbidden|prohibit)\b/i;
-const EDIT_TOOLS = new Set([
-  "edit_file",
-  "write_file",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "write_to_file",
-]);
-const VERIFY_CMD_RE =
-  /\b(?:pytest|vitest|jest|mocha|ctest|cargo\s+(?:test|nextest|check|clippy|fmt)|biome\s+(?:ci|check)|eslint|tsc|mypy|ruff|(?:npm|pnpm|yarn|bun|go|dotnet)\s+test|npm\s+run\s+(?:test|lint|check|build)|pnpm\s+run\s+(?:test|lint|check|build)|node\s+--test|leak-check|plugin\s+validate|make\s+(?:test|check))\b/i;
 const EXIT_NONZERO_RE = /Command exited with code ([1-9]\d*)\b/;
 const EXIT_ZERO_RE = /Command exited with code 0\b/;
 
@@ -475,9 +469,10 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
     }
 
     const editedSet = new Set();
-    const pendingCmds = new Map();
+    const pendingCalls = [];
     let lastCheck = null;
-    const normWs = cwd ? path.resolve(cwd).replace(/\\/g, "/") : "";
+    const normWs = cwd ? path.resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "") : "";
+    const normWsLower = normWs.toLowerCase();
 
     for (const rawLine of text.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
@@ -493,46 +488,43 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
       if (stepIdx >= checkpointStep) continue;
 
       if (ev.type === "PLANNER_RESPONSE" && Array.isArray(ev.tool_calls)) {
+        pendingCalls.length = 0;
         for (const tc of ev.tool_calls) {
           const name = String(tc?.name || "");
-          let args = tc?.arguments;
-          if (typeof args === "string") {
-            try {
-              args = JSON.parse(args);
-            } catch {
-              args = {};
-            }
-          }
+          const args = parseTranscriptToolArgs(tc);
+          let verifyLabel = "";
           if (EDIT_TOOLS.has(name)) {
             const rawPath = String(args?.Path || args?.TargetFile || args?.path || "").trim();
             if (rawPath) {
               const norm = rawPath.replace(/\\/g, "/");
-              const rel = normWs && norm.startsWith(`${normWs}/`) ? norm.slice(normWs.length + 1) : path.basename(norm);
+              const matchesWs = normWs && norm.toLowerCase().startsWith(`${normWsLower}/`);
+              const rel = matchesWs ? norm.slice(normWs.length + 1) : path.basename(norm);
               editedSet.add(rel);
             }
           } else if (name === "run_command") {
             const cmd = String(args?.CommandLine || args?.command || "").trim();
             if (cmd && VERIFY_CMD_RE.test(cmd)) {
-              const summary = String(args?.toolSummary || cmd.slice(0, 60)).trim();
-              if (tc?.id) pendingCmds.set(String(tc.id), summary);
-              else pendingCmds.set("__last__", summary);
+              verifyLabel = String(args?.toolSummary || cmd.slice(0, 60)).trim();
             }
           }
+          pendingCalls.push({ name, id: tc?.id ? String(tc.id) : "", verifyLabel });
         }
-      } else if (ev.type === "GENERIC" && pendingCmds.size > 0) {
-        const callId = ev.tool_call_id ? String(ev.tool_call_id) : "__last__";
-        const label = pendingCmds.get(callId) || pendingCmds.get("__last__");
-        if (label) {
+      } else if (ev.type === "GENERIC" && pendingCalls.length > 0) {
+        let matched = null;
+        if (ev.tool_call_id) {
+          const idx = pendingCalls.findIndex((p) => p.id === String(ev.tool_call_id));
+          if (idx >= 0) matched = pendingCalls.splice(idx, 1)[0];
+        }
+        if (!matched) matched = pendingCalls.shift();
+        if (matched?.verifyLabel) {
           const content = String(ev.content || "");
           const err = String(ev.error || "");
           const status = String(ev.status || "").toUpperCase();
           if (status === "ERROR" || err || EXIT_NONZERO_RE.test(content)) {
-            lastCheck = `${label}: FAILED`;
+            lastCheck = `${matched.verifyLabel}: FAILED`;
           } else if (EXIT_ZERO_RE.test(content)) {
-            lastCheck = `${label}: passed`;
+            lastCheck = `${matched.verifyLabel}: passed`;
           }
-          pendingCmds.delete(callId);
-          pendingCmds.delete("__last__");
         }
       }
     }
