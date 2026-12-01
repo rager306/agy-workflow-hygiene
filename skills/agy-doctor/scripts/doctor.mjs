@@ -1,0 +1,409 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency offline Antigravity environment doctor (`workflow-hygiene`).
+ * Audits local configuration across CLI, IDE, Desktop App, WSL, and Windows for:
+ *   - 4x custom-agent quota traps (`agents/*.md`)
+ *   - 20K `defaultRulesBudget` exhaustion across global/plugin/workspace rules
+ *   - Duplicate plugin installations across discovery roots
+ *   - Hook protocol & cross-platform footguns (`PreToolUse` `{}` deny trap,
+ *     `$PLUGIN_ROOT` shell expansion, `python3`/`.sh` commands, duplicate snapshots)
+ *   - MCP Turn-1 schema footprint bloat
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  attachStdoutEpipeHandler,
+  readJsonFileSafe,
+  readPluginVersion,
+  resolveGeminiConfigDir,
+  resolveGeminiHome,
+  stripBom,
+} from "../../../scripts/host-compat.mjs";
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
+
+export const RULES_BUDGET_TOKENS = 20_000;
+export const RULES_WARN_TOKENS = 15_000;
+export const MCP_SERVERS_WARN = 6;
+export const MCP_SCHEMAS_WARN = 60;
+
+function listMdFiles(dir) {
+  if (!dir || !fs.existsSync(dir)) return [];
+  const out = [];
+  try {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.toLowerCase().endsWith(".md")) {
+        out.push(path.join(dir, ent.name));
+      }
+    }
+  } catch {
+    // ignore unreadable dir
+  }
+  return out.sort();
+}
+
+function listPluginDirs(rootDir) {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  const out = [];
+  try {
+    for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const full = path.join(rootDir, ent.name);
+      const manifest = readJsonFileSafe(path.join(full, "plugin.json"));
+      if (manifest && typeof manifest === "object") {
+        out.push({
+          name: typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : ent.name,
+          version: typeof manifest.version === "string" ? manifest.version.trim() : "unknown",
+          dir: full,
+        });
+      }
+    }
+  } catch {
+    // ignore unreadable dir
+  }
+  return out;
+}
+
+function isAlwaysOnRuleFile(filePath, content) {
+  const base = path.basename(filePath).toUpperCase();
+  if (base === "AGENTS.MD") return true;
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  if (!fm) return true;
+  return /^trigger:\s*always_on\b/m.test(fm[1]) || !/^trigger:/m.test(fm[1]);
+}
+
+function auditHooksFile(filePath, findings) {
+  const raw = readJsonFileSafe(filePath);
+  if (!raw || typeof raw !== "object") return { hasSessionStartSnapshot: false };
+
+  let hasSessionStartSnapshot = false;
+  const checkCommand = (eventName, cmd, groupName) => {
+    if (typeof cmd !== "string" || !cmd.trim()) return;
+    if (/\$\{?PLUGIN_ROOT\}?/.test(cmd)) {
+      findings.push({
+        severity: "WARN",
+        code: "hook-plugin-root-var",
+        target: filePath,
+        message: `${groupName}.${eventName} shell-expands $PLUGIN_ROOT (breaks strict validation / Windows cmd).`,
+      });
+    }
+    if (/\bpython3\b|\b(?:bash|sh)\s+-c\b|\.sh\b/i.test(cmd)) {
+      findings.push({
+        severity: "WARN",
+        code: "hook-nonportable-shell",
+        target: filePath,
+        message: `${groupName}.${eventName} invokes python3 or POSIX shell (breaks Windows cmd /c).`,
+      });
+    }
+    if (eventName === "PreToolUse") {
+      const hasEmptyFallback =
+        /(?:stdout\.write|console\.log)\(\s*(?:['"]\{\}\\?n?['"]|JSON\.stringify\(\s*\{\s*\}\s*\))\s*\)/.test(cmd);
+      if (hasEmptyFallback) {
+        findings.push({
+          severity: "ERROR",
+          code: "pretooluse-empty-object-deny",
+          target: filePath,
+          message: `${groupName}.PreToolUse fails open with {} without an explicit "decision" (Antigravity treats {} in PreToolUse as deny).`,
+        });
+      }
+    }
+    if (eventName === "SessionStart" && /session[-_]start|snapshot/i.test(cmd)) {
+      hasSessionStartSnapshot = true;
+    }
+  };
+
+  for (const [groupName, group] of Object.entries(raw)) {
+    if (!group || typeof group !== "object" || group.enabled === false) continue;
+    for (const [eventName, entries] of Object.entries(group)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (typeof entry?.command === "string") {
+          checkCommand(eventName, entry.command, groupName);
+        }
+        if (Array.isArray(entry?.hooks)) {
+          for (const sub of entry.hooks) {
+            if (typeof sub?.command === "string") {
+              checkCommand(eventName, sub.command, groupName);
+            }
+          }
+        }
+      }
+    }
+  }
+  return { hasSessionStartSnapshot };
+}
+
+/**
+ * Run offline Antigravity environment audit.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string, workspace?: string }} [opts]
+ */
+export function runDoctor(opts = {}) {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const geminiHome = resolveGeminiHome({ env, homeDir });
+  const configDir = resolveGeminiConfigDir({ env, homeDir });
+  const workspace = opts.workspace ? path.resolve(opts.workspace) : "";
+
+  const findings = [];
+
+  // 1. Discover plugins across all roots and detect duplicates (#1937)
+  const pluginRoots = [
+    path.join(configDir, "plugins"),
+    path.join(geminiHome, "antigravity-cli", "plugins"),
+    path.join(geminiHome, "antigravity-ide", "plugins"),
+    path.join(geminiHome, "antigravity", "plugins"),
+  ];
+  if (workspace) {
+    pluginRoots.push(path.join(workspace, ".agents", "plugins"));
+  }
+
+  const pluginsByName = new Map();
+  const allPlugins = [];
+  for (const root of pluginRoots) {
+    for (const pl of listPluginDirs(root)) {
+      allPlugins.push(pl);
+      const list = pluginsByName.get(pl.name) || [];
+      list.push(pl.dir);
+      pluginsByName.set(pl.name, list);
+    }
+  }
+  for (const [name, dirs] of pluginsByName.entries()) {
+    if (dirs.length > 1) {
+      findings.push({
+        severity: "WARN",
+        code: "duplicate-plugin",
+        target: name,
+        message: `Plugin "${name}" installed in ${dirs.length} roots: ${dirs.join(", ")}`,
+      });
+    }
+  }
+
+  // 2. 4x custom-agent quota trap check (#1890)
+  const agentRoots = [path.join(homeDir, ".agents", "agents")];
+  if (workspace) agentRoots.push(path.join(workspace, ".agents", "agents"));
+  for (const pl of allPlugins) {
+    agentRoots.push(path.join(pl.dir, "agents"));
+  }
+  const customAgents = [];
+  for (const aDir of agentRoots) {
+    for (const f of listMdFiles(aDir)) {
+      customAgents.push(f);
+    }
+  }
+  if (customAgents.length > 0) {
+    findings.push({
+      severity: "WARN",
+      code: "custom-agent-4x-quota",
+      target: customAgents[0],
+      message: `Found ${customAgents.length} custom agent file(s) (custom agents incur 4x Gemini quota on agy >= 1.5.17): ${customAgents
+        .slice(0, 5)
+        .map((f) => path.basename(f))
+        .join(", ")}`,
+    });
+  }
+
+  // 3. 20K defaultRulesBudget audit (#202731)
+  const ruleFiles = [];
+  const globalAgents = path.join(configDir, "AGENTS.md");
+  if (fs.existsSync(globalAgents)) ruleFiles.push(globalAgents);
+  ruleFiles.push(...listMdFiles(path.join(configDir, "rules")));
+  for (const pl of allPlugins) {
+    ruleFiles.push(...listMdFiles(path.join(pl.dir, "rules")));
+  }
+  if (workspace) {
+    const wsAgents = path.join(workspace, "AGENTS.md");
+    if (fs.existsSync(wsAgents)) ruleFiles.push(wsAgents);
+    ruleFiles.push(...listMdFiles(path.join(workspace, ".agents", "rules")));
+  }
+
+  let totalRuleBytes = 0;
+  const activeRuleFiles = [];
+  const seenRulePaths = new Set();
+  for (const rf of ruleFiles) {
+    const resolved = path.resolve(rf);
+    if (seenRulePaths.has(resolved)) continue;
+    seenRulePaths.add(resolved);
+    try {
+      const content = stripBom(fs.readFileSync(resolved, "utf8"));
+      if (!isAlwaysOnRuleFile(resolved, content)) continue;
+      const bytes = Buffer.byteLength(content, "utf8");
+      totalRuleBytes += bytes;
+      activeRuleFiles.push({ path: resolved, bytes, estTokens: Math.ceil(bytes / 4) });
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  const estRuleTokens = Math.ceil(totalRuleBytes / 4);
+  if (estRuleTokens >= RULES_BUDGET_TOKENS) {
+    findings.push({
+      severity: "ERROR",
+      code: "rules-budget-exceeded",
+      target: "rules",
+      message: `Estimated always_on rules footprint (~${estRuleTokens.toLocaleString()} tokens across ${activeRuleFiles.length} files) exceeds the 20,000-token defaultRulesBudget; rules risk silent demotion.`,
+    });
+  } else if (estRuleTokens >= RULES_WARN_TOKENS) {
+    findings.push({
+      severity: "WARN",
+      code: "rules-budget-high",
+      target: "rules",
+      message: `Estimated always_on rules footprint (~${estRuleTokens.toLocaleString()} / 20,000 tokens across ${activeRuleFiles.length} files) is above 75% of defaultRulesBudget.`,
+    });
+  }
+
+  // 4. Hook protocol & cross-platform safety audit
+  const hookFiles = [];
+  const globalHooks = path.join(configDir, "hooks.json");
+  if (fs.existsSync(globalHooks)) hookFiles.push(globalHooks);
+  if (workspace) {
+    const wsHooks = path.join(workspace, ".agents", "hooks.json");
+    if (fs.existsSync(wsHooks)) hookFiles.push(wsHooks);
+  }
+  for (const pl of allPlugins) {
+    const ph = path.join(pl.dir, "hooks.json");
+    if (fs.existsSync(ph)) hookFiles.push(ph);
+  }
+  let snapshotHookCount = 0;
+  for (const hf of hookFiles) {
+    const res = auditHooksFile(hf, findings);
+    if (res.hasSessionStartSnapshot) snapshotHookCount += 1;
+  }
+  const hasDedupedFastPair = pluginsByName.has("workflow-hygiene") && pluginsByName.has("agy-fast");
+  const effectiveSnapshotHooks = hasDedupedFastPair ? snapshotHookCount - 1 : snapshotHookCount;
+  if (effectiveSnapshotHooks > 1) {
+    findings.push({
+      severity: "INFO",
+      code: "multiple-session-start-snapshots",
+      target: "hooks",
+      message: `Detected ${snapshotHookCount} hooks.json files registering SessionStart snapshot handlers.`,
+    });
+  }
+
+  // 5. MCP Turn-1 footprint audit (deduplicated across CLI/IDE/App surfaces)
+  const mcpCfgPath = path.join(configDir, "mcp_config.json");
+  const hasMcpConfig = fs.existsSync(mcpCfgPath);
+  const mcpCfg = readJsonFileSafe(mcpCfgPath);
+  const enabledServers = [];
+  if (mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object") {
+    for (const [name, cfg] of Object.entries(mcpCfg.mcpServers)) {
+      if (cfg && typeof cfg === "object" && cfg.disabled !== true) {
+        enabledServers.push(name);
+      }
+    }
+  }
+  const uniqueSchemas = new Set();
+  for (const surf of ["antigravity-cli", "antigravity-ide", "antigravity"]) {
+    const mcpDir = path.join(geminiHome, surf, "mcp");
+    if (!fs.existsSync(mcpDir)) continue;
+    try {
+      for (const srv of fs.readdirSync(mcpDir, { withFileTypes: true })) {
+        if (!srv.isDirectory()) continue;
+        if (hasMcpConfig && !enabledServers.includes(srv.name)) continue;
+        const files = fs.readdirSync(path.join(mcpDir, srv.name)).filter((f) => f.endsWith(".json"));
+        for (const f of files) uniqueSchemas.add(`${srv.name}/${f}`);
+      }
+    } catch {
+      // ignore unreadable dir
+    }
+  }
+  const cachedToolSchemas = uniqueSchemas.size;
+  if (enabledServers.length >= MCP_SERVERS_WARN || cachedToolSchemas >= MCP_SCHEMAS_WARN) {
+    findings.push({
+      severity: "WARN",
+      code: "mcp-turn1-footprint",
+      target: path.join(configDir, "mcp_config.json"),
+      message: `${enabledServers.length} enabled MCP server(s) (${cachedToolSchemas} cached tool schemas) inflate Turn-1 baseline; disable unused servers with \`agy mcp disable <name>\`.`,
+    });
+  }
+
+  const counts = { ERROR: 0, WARN: 0, INFO: 0 };
+  for (const f of findings) {
+    counts[f.severity] = (counts[f.severity] || 0) + 1;
+  }
+
+  return {
+    pluginVersion: PLUGIN_VERSION,
+    geminiHome,
+    workspace: workspace || null,
+    summary: {
+      pluginsInstalled: allPlugins.length,
+      customAgentFiles: customAgents.length,
+      alwaysOnRuleFiles: activeRuleFiles.length,
+      alwaysOnRuleBytes: totalRuleBytes,
+      estRuleTokens,
+      rulesBudgetTokens: RULES_BUDGET_TOKENS,
+      enabledMcpServers: enabledServers.length,
+      cachedMcpToolSchemas: cachedToolSchemas,
+      counts,
+    },
+    findings,
+  };
+}
+
+function formatTextReport(report) {
+  const s = report.summary;
+  const lines = [
+    `AGY Environment Doctor (workflow-hygiene@${report.pluginVersion})`,
+    `Plugins: ${s.pluginsInstalled} | Custom agents (4x): ${s.customAgentFiles} | Rules: ~${s.estRuleTokens.toLocaleString()}/${s.rulesBudgetTokens.toLocaleString()} tok (${s.alwaysOnRuleFiles} files) | MCP: ${s.enabledMcpServers} servers (${s.cachedMcpToolSchemas} schemas)`,
+    `Findings: ${s.counts.ERROR} ERROR, ${s.counts.WARN} WARN, ${s.counts.INFO} INFO`,
+  ];
+  if (report.findings.length === 0) {
+    lines.push("Status: OK — no Antigravity configuration or quota footguns detected.");
+  } else {
+    lines.push("");
+    for (const f of report.findings) {
+      lines.push(`[${f.severity}] (${f.code}) ${f.message}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function parseArgs(argv) {
+  const opts = { json: false, strict: false, workspace: "" };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--json") opts.json = true;
+    else if (a === "--strict") opts.strict = true;
+    else if (a === "--workspace") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --workspace");
+      opts.workspace = argv[++i];
+    } else if (a === "--help" || a === "-h") {
+      opts.help = true;
+    } else {
+      throw new Error(`Unknown argument: ${a}`);
+    }
+  }
+  return opts;
+}
+
+export function runCli(argv = process.argv.slice(2)) {
+  attachStdoutEpipeHandler();
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}\n`);
+    return 2;
+  }
+  if (opts.help) {
+    process.stdout.write(
+      `Usage: node doctor.mjs [--workspace <dir>] [--json] [--strict]\n` +
+        `Audits Antigravity plugins, 4x custom agents, 20K rules budget, hooks, and MCP Turn-1 footprint.\n`,
+    );
+    return 0;
+  }
+  const report = runDoctor({ workspace: opts.workspace || process.cwd() });
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatTextReport(report));
+  }
+  return opts.strict && report.summary.counts.ERROR > 0 ? 1 : 0;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  process.exitCode = runCli();
+}

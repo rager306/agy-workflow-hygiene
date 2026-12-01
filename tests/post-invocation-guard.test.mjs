@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { analyzeRecentTrajectory, handlePostInvocation } from "../scripts/post-invocation-guard.mjs";
+
+function writeJsonl(filePath, rows) {
+  fs.writeFileSync(filePath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+}
+
+test("PostInvocation loop circuit breaker stays silent on normal turns, nudges once at 5x, and terminates at 8x", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-post-inv-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+    const payload = { conversationId: "conv-loop-1", transcriptPath: tpath };
+
+    const makeRepeatRows = (count) => {
+      const rows = [{ type: "USER_INPUT", step_index: 1, content: "fix bug" }];
+      for (let i = 0; i < count; i += 1) {
+        rows.push({
+          type: "PLANNER_RESPONSE",
+          step_index: 2 + i * 2,
+          tool_calls: [{ name: "edit_file", arguments: { Path: "/repo/a.js", Target: "foo", Replacement: "bar" } }],
+        });
+        rows.push({ type: "GENERIC", step_index: 3 + i * 2, status: "ERROR", error: "target not found" });
+      }
+      return rows;
+    };
+
+    // 4 repeats -> below default threshold (5), must return {}
+    writeJsonl(tpath, makeRepeatRows(4));
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 5 repeats -> single nudge
+    writeJsonl(tpath, makeRepeatRows(5));
+    const nudge1 = handlePostInvocation(payload, env);
+    assert.equal(nudge1.terminationBehavior, undefined);
+    assert.equal(nudge1.injectSteps?.length, 1);
+    assert.match(nudge1.injectSteps[0].systemMessage.systemMessage, /Detected 5 identical consecutive/);
+
+    // 6 repeats (same episode) -> deduped, must not spam cache
+    writeJsonl(tpath, makeRepeatRows(6));
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 8 repeats -> terminate cleanly
+    writeJsonl(tpath, makeRepeatRows(8));
+    const term = handlePostInvocation(payload, env);
+    assert.equal(term.terminationBehavior, "terminate");
+    assert.equal(term.injectSteps?.length, 1);
+    assert.match(term.injectSteps[0].systemMessage.systemMessage, /Stopped execution after 8 identical/);
+
+    // Disabled via env -> always {}
+    assert.deepEqual(handlePostInvocation(payload, { ...env, AGY_LOOP_GUARD: "0" }), {});
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PostInvocation opt-in verification gate nudges at most once per edit epoch and skips verified or subagent turns", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-verify-gate-"));
+  try {
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(ws, { recursive: true });
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const baseEnv = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+
+    // Unverified source edit followed by stopping planner response
+    const unverifiedRows = [
+      { type: "USER_INPUT", step_index: 1, content: "update logic" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        tool_calls: [
+          { name: "edit_file", arguments: { Path: path.join(ws, "app.mjs"), Target: "a", Replacement: "b" } },
+        ],
+      },
+      { type: "GENERIC", step_index: 3, content: "ok" },
+      { type: "PLANNER_RESPONSE", step_index: 4, response: "All done!" },
+    ];
+    writeJsonl(tpath, unverifiedRows);
+    const payload = { conversationId: "conv-vg-1", transcriptPath: tpath, workspacePaths: [ws] };
+
+    // Off by default
+    assert.deepEqual(handlePostInvocation(payload, baseEnv), {});
+
+    // Enabled via .agy-verify-gate marker -> force_continue ONCE
+    fs.writeFileSync(path.join(ws, ".agy-verify-gate"), "", "utf8");
+    const first = handlePostInvocation(payload, baseEnv);
+    assert.equal(first.terminationBehavior, "force_continue");
+    assert.match(first.injectSteps[0].systemMessage.systemMessage, /Verification Gate/);
+
+    // Second invocation on same edit epoch -> must NOT nudge again (maxNudges = 1)
+    assert.deepEqual(handlePostInvocation(payload, baseEnv), {});
+
+    // Subagent payload -> never nudged
+    assert.deepEqual(
+      handlePostInvocation(
+        { ...payload, conversationId: "sub-1", isSubagent: true },
+        { ...baseEnv, AGY_VERIFY_GATE: "1" },
+      ),
+      {},
+    );
+
+    // Verified edit (test command ran after source edit) -> {}
+    const verifiedRows = [
+      ...unverifiedRows.slice(0, 3),
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: "node --test tests/*.test.mjs" } }],
+      },
+      { type: "GENERIC", step_index: 5, content: "Command exited with code 0." },
+      { type: "PLANNER_RESPONSE", step_index: 6, response: "Tests passed." },
+    ];
+    writeJsonl(tpath, verifiedRows);
+    const traj = analyzeRecentTrajectory(verifiedRows);
+    assert.equal(traj.unverifiedSourceEdit, false);
+    assert.deepEqual(
+      handlePostInvocation({ ...payload, conversationId: "conv-vg-2" }, { ...baseEnv, AGY_VERIFY_GATE: "1" }),
+      {},
+    );
+
+    // Distinct >240-char commands sharing prefix must NOT trigger loop guard, and `git diff tests/foo.test.mjs` must NOT count as verification
+    const prefix = "env FOO=1 ".repeat(30);
+    const distinctRows = [
+      { type: "USER_INPUT", step_index: 1, content: "work" },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        type: "PLANNER_RESPONSE",
+        step_index: 2 + i,
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: `${prefix} echo step-${i}` } }],
+      })),
+    ];
+    assert.equal(analyzeRecentTrajectory(distinctRows).repeatCount, 1);
+
+    const fakeVerifyRows = [
+      ...unverifiedRows.slice(0, 3),
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        tool_calls: [{ name: "run_command", arguments: { CommandLine: "git diff tests/foo.test.mjs" } }],
+      },
+      { type: "PLANNER_RESPONSE", step_index: 5, response: "done" },
+    ];
+    assert.equal(analyzeRecentTrajectory(fakeVerifyRows).unverifiedSourceEdit, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

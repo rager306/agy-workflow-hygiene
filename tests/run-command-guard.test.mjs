@@ -76,8 +76,10 @@ test("rewriteCommand applies conservative cross-platform allowlist rewrites and 
 });
 
 test("handlePreToolUse honors allow+overwrite contract, double-opt-in rtk delegation, and fail-open fallback", () => {
-  // Non-run_command passes through
-  assert.deepEqual(handlePreToolUse({ toolCall: { name: "read_file", args: { Path: "a.js" } } }, {}), {});
+  // Non-run_command passes through with explicit decision:"allow" (Antigravity treats {} as deny)
+  assert.deepEqual(handlePreToolUse({ toolCall: { name: "read_file", args: { Path: "a.js" } } }, {}), {
+    decision: "allow",
+  });
 
   // Native allow+overwrite
   assert.deepEqual(
@@ -101,7 +103,7 @@ test("handlePreToolUse honors allow+overwrite contract, double-opt-in rtk delega
         },
       },
     ),
-    {},
+    { decision: "allow" },
   );
   assert.equal(probed, false);
 
@@ -118,14 +120,14 @@ test("handlePreToolUse honors allow+overwrite contract, double-opt-in rtk delega
     },
   );
 
-  // With AGY_WORKFLOW_HYGIENE_RTK=1 and rtk missing: fails open / falls back cleanly
+  // With AGY_WORKFLOW_HYGIENE_RTK=1 and rtk missing: fails open with explicit decision:"allow"
   assert.deepEqual(
     handlePreToolUse(
       { toolCall: { name: "run_command", args: { CommandLine: "cargo test --workspace" } } },
       { AGY_WORKFLOW_HYGIENE_RTK: "1" },
       { isRtkAvailable: () => false },
     ),
-    {},
+    { decision: "allow" },
   );
   assert.deepEqual(
     handlePreToolUse(
@@ -219,7 +221,7 @@ test("generated inline ESM loader executes end-to-end and fails open when plugin
       windowsHide: true,
     });
     assert.equal(miss.status, 0);
-    assert.deepEqual(JSON.parse(miss.stdout.trim()), {});
+    assert.deepEqual(JSON.parse(miss.stdout.trim()), { decision: "allow" });
   } finally {
     fs.rmSync(emptyDir, { recursive: true, force: true });
   }

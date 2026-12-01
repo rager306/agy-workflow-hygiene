@@ -1,0 +1,35 @@
+---
+name: agy-doctor
+description: Offline environment diagnostics for Google Antigravity (CLI, IDE, App, WSL): checks 4x custom-agent quota traps, 20K defaultRulesBudget usage, duplicate plugin installs, PreToolUse empty-object deny bugs, non-portable hook commands, and MCP Turn-1 schema bloat. Use when the user asks to diagnose Antigravity setup, plugins, hooks, quota leaks, or Turn-1 context bloat.
+---
+
+# AGY Environment Doctor (`/agy-doctor`)
+
+Run a fast, offline, read-only audit of the local Antigravity configuration across Linux CLI, Windows IDE/App, and WSL.
+
+## What It Checks
+
+1. **4x Custom-Agent Quota Traps (`#1890`)**: Detects custom `agents/*.md` files in installed plugins, `~/.agents/agents/`, or `<workspace>/.agents/agents/`.
+2. **20,000-Token `defaultRulesBudget` (`#202731`)**: Sums all active `always_on` rules across `~/.gemini/config/AGENTS.md`, `~/.gemini/config/rules/`, plugin `rules/`, and workspace `AGENTS.md` / `.agents/rules/`, warning above 15,000 tokens and flagging errors above 20,000 tokens.
+3. **Duplicate Plugin Discovery (`#1937`)**: Flags plugins installed in more than one discovery root (`~/.gemini/config/plugins`, surface-specific `plugins/`, or `.agents/plugins/`).
+4. **Hook Protocol & Cross-Platform Safety**:
+   - Flags `PreToolUse` fail-open handlers that emit `{}` without an explicit `"decision"` (Antigravity treats `{}` in `PreToolUse` as `deny`).
+   - Flags shell-expanded `$PLUGIN_ROOT` / `${PLUGIN_ROOT}` and `python3`/`.sh` commands that fail on Windows `cmd /c`.
+5. **MCP Turn-1 Footprint**: Counts enabled MCP servers in `mcp_config.json` and cached tool schemas under `<appDataDir>/mcp/`.
+
+## Run
+
+```bash
+node <plugin-root>/skills/agy-doctor/scripts/doctor.mjs --workspace "$(pwd)"
+```
+
+Flags:
+- `--workspace <dir>`: Workspace root to include in rule, agent, and hook checks (defaults to current working directory).
+- `--json`: Emit machine-readable JSON summary and findings.
+- `--strict`: Exit `1` if any `ERROR` finding is present (default exit `0`).
+
+## Interpreting Output
+
+- Fix `ERROR` items first (`pretooluse-empty-object-deny`, `rules-budget-exceeded`).
+- For `custom-agent-4x-quota`, remove custom `agents/*.md` and use built-in `self`/`research` subagents with `rules/` and `skills/`.
+- For `mcp-turn1-footprint`, suspend unused global MCP servers via `agy mcp disable <name>`.

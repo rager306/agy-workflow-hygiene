@@ -44,6 +44,10 @@ export const REQUEST_MAX_AGE_SECONDS = 600;
 export const DISPATCH_COOLDOWN_SECONDS = 120;
 export const GIT_LEDGER_TIMEOUT_MS = 1500;
 export const MAX_LEDGER_STATUS_LINES = 25;
+export const MAX_INVARIANTS_BYTES = 1200;
+export const MAX_INVARIANT_ITEMS = 8;
+export const MAX_PRE_CKPT_FILES = 8;
+export const PRE_CKPT_TAIL_BYTES = 256 * 1024;
 const DISPATCH_SETTLE_MS = 600;
 const DISPATCH_WAIT_TIMEOUT_MS = 15_000;
 const DISPATCH_WAIT_PROC_MS = 20_000;
@@ -355,6 +359,191 @@ export function consumeExplicitRequest(requestDir, stateDir, convId, paneId, now
   return { ...raw, command: cmd, _requestPath: reqPath };
 }
 
+const INVARIANT_HEADING_RE = /^#{1,3}\s+.*(?:invariant|hard\s+rule|never|constraint)/i;
+const NEGATIVE_BULLET_RE = /\b(?:never|do\s+not|don't|must\s+not|hard\s+rule|forbidden|prohibit)\b/i;
+const EDIT_TOOLS = new Set([
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+]);
+const VERIFY_CMD_RE =
+  /\b(?:pytest|vitest|jest|mocha|ctest|cargo\s+(?:test|nextest|check|clippy|fmt)|biome\s+(?:ci|check)|eslint|tsc|mypy|ruff|(?:npm|pnpm|yarn|bun|go|dotnet)\s+test|npm\s+run\s+(?:test|lint|check|build)|pnpm\s+run\s+(?:test|lint|check|build)|node\s+--test|leak-check|plugin\s+validate|make\s+(?:test|check))\b/i;
+const EXIT_NONZERO_RE = /Command exited with code ([1-9]\d*)\b/;
+const EXIT_ZERO_RE = /Command exited with code 0\b/;
+
+/**
+ * Extract compact pinned negative constraints / invariants from `.agy-invariants.md`
+ * or workspace `AGENTS.md` / `CLAUDE.md` so post-compaction turns retain hard rules.
+ */
+export function extractPinnedInvariants(cwd, maxBytes = MAX_INVARIANTS_BYTES) {
+  if (!cwd) return [];
+  if (process.platform === "win32" && isWslUncPath(cwd)) return [];
+  const candidates = [
+    { file: path.join(cwd, ".agy-invariants.md"), allBullets: true },
+    { file: path.join(cwd, "AGENTS.md"), allBullets: false },
+    { file: path.join(cwd, "CLAUDE.md"), allBullets: false },
+  ];
+  const collected = [];
+  const seen = new Set();
+  let totalBytes = 0;
+
+  for (const cand of candidates) {
+    if (collected.length >= MAX_INVARIANT_ITEMS || totalBytes >= maxBytes) break;
+    if (!fs.existsSync(cand.file)) continue;
+    let raw;
+    try {
+      const st = fs.statSync(cand.file);
+      if (!st.isFile() || st.size > 128 * 1024) continue;
+      raw = stripBom(fs.readFileSync(cand.file, "utf8"));
+    } catch {
+      continue;
+    }
+
+    let inFence = false;
+    let fenceChar = "";
+    let inInvariantSection = cand.allBullets;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      const fm = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fm) {
+        if (!inFence) {
+          inFence = true;
+          fenceChar = fm[1][0];
+        } else if (fm[1][0] === fenceChar) {
+          inFence = false;
+          fenceChar = "";
+        }
+        continue;
+      }
+      if (inFence) continue;
+      if (!cand.allBullets && /^#{1,3}\s+/.test(trimmed)) {
+        inInvariantSection = INVARIANT_HEADING_RE.test(trimmed);
+        continue;
+      }
+      if (!/^[-*+]\s+/.test(trimmed)) continue;
+      const body = trimmed.replace(/^[-*+]\s+/, "").trim();
+      if (body.length < 12) continue;
+      if (!inInvariantSection && !NEGATIVE_BULLET_RE.test(body)) continue;
+      const compact = body.length > 180 ? `${body.slice(0, 177).trimEnd()}...` : body;
+      const key = compact.toLowerCase();
+      if (seen.has(key)) continue;
+      const nextBytes = Buffer.byteLength(compact, "utf8") + 4;
+      if (totalBytes + nextBytes > maxBytes) break;
+      seen.add(key);
+      collected.push(compact);
+      totalBytes += nextBytes;
+      if (collected.length >= MAX_INVARIANT_ITEMS) break;
+    }
+    if (cand.allBullets && collected.length > 0) break;
+  }
+  return collected;
+}
+
+/**
+ * Scan a bounded tail of `transcriptPath` before `checkpointStep` to recover
+ * recently edited file paths and the latest verification command outcome.
+ */
+export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd = "") {
+  const empty = { editedFiles: [], lastCheck: null };
+  if (!transcriptPath || !fs.existsSync(transcriptPath) || checkpointStep < 0) return empty;
+  try {
+    const st = fs.statSync(transcriptPath);
+    if (!st.isFile() || st.size === 0) return empty;
+    const readSize = Math.min(st.size, PRE_CKPT_TAIL_BYTES);
+    const start = st.size - readSize;
+    const fd = fs.openSync(transcriptPath, "r");
+    const buf = Buffer.alloc(readSize);
+    let bytesRead = 0;
+    try {
+      while (bytesRead < readSize) {
+        const n = fs.readSync(fd, buf, bytesRead, readSize - bytesRead, start + bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (start > 0) {
+      const firstNl = text.indexOf("\n");
+      text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+    } else {
+      text = stripBom(text);
+    }
+
+    const editedSet = new Set();
+    const pendingCmds = new Map();
+    let lastCheck = null;
+    const normWs = cwd ? path.resolve(cwd).replace(/\\/g, "/") : "";
+
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!ev || typeof ev !== "object") continue;
+      const stepIdx = typeof ev.step_index === "number" ? ev.step_index : -1;
+      if (stepIdx >= checkpointStep) continue;
+
+      if (ev.type === "PLANNER_RESPONSE" && Array.isArray(ev.tool_calls)) {
+        for (const tc of ev.tool_calls) {
+          const name = String(tc?.name || "");
+          let args = tc?.arguments;
+          if (typeof args === "string") {
+            try {
+              args = JSON.parse(args);
+            } catch {
+              args = {};
+            }
+          }
+          if (EDIT_TOOLS.has(name)) {
+            const rawPath = String(args?.Path || args?.TargetFile || args?.path || "").trim();
+            if (rawPath) {
+              const norm = rawPath.replace(/\\/g, "/");
+              const rel = normWs && norm.startsWith(`${normWs}/`) ? norm.slice(normWs.length + 1) : path.basename(norm);
+              editedSet.add(rel);
+            }
+          } else if (name === "run_command") {
+            const cmd = String(args?.CommandLine || args?.command || "").trim();
+            if (cmd && VERIFY_CMD_RE.test(cmd)) {
+              const summary = String(args?.toolSummary || cmd.slice(0, 60)).trim();
+              if (tc?.id) pendingCmds.set(String(tc.id), summary);
+              else pendingCmds.set("__last__", summary);
+            }
+          }
+        }
+      } else if (ev.type === "GENERIC" && pendingCmds.size > 0) {
+        const callId = ev.tool_call_id ? String(ev.tool_call_id) : "__last__";
+        const label = pendingCmds.get(callId) || pendingCmds.get("__last__");
+        if (label) {
+          const content = String(ev.content || "");
+          const err = String(ev.error || "");
+          const status = String(ev.status || "").toUpperCase();
+          if (status === "ERROR" || err || EXIT_NONZERO_RE.test(content)) {
+            lastCheck = `${label}: FAILED`;
+          } else if (EXIT_ZERO_RE.test(content)) {
+            lastCheck = `${label}: passed`;
+          }
+          pendingCmds.delete(callId);
+          pendingCmds.delete("__last__");
+        }
+      }
+    }
+
+    const editedFiles = [...editedSet].slice(-MAX_PRE_CKPT_FILES);
+    return { editedFiles, lastCheck };
+  } catch {
+    return empty;
+  }
+}
+
 export function collectGitLedger(cwd) {
   if (!cwd) return null;
   if (process.platform === "win32" && isWslUncPath(cwd)) return null;
@@ -476,14 +665,33 @@ export function handlePreInvocation(payload, env = process.env) {
           : "") || "";
       const cwd = String(wsCandidate || payload?.cwd || "").trim();
       const ledger = collectGitLedger(cwd);
+      const preCkpt = extractPreCheckpointContext(tpath, lastCkpt, cwd);
+      const invariants = extractPinnedInvariants(cwd);
       const ledgerPart = ledger ? ` Workspace \`${cwd}\`: ${ledger}.` : "";
+      const editedPart =
+        preCkpt.editedFiles.length > 0
+          ? ` Pre-checkpoint edited files (re-read before further edits): ${preCkpt.editedFiles.join(", ")}.`
+          : "";
+      const checkPart = preCkpt.lastCheck ? ` Last verification before checkpoint: ${preCkpt.lastCheck}.` : "";
+      const invPart =
+        invariants.length > 0
+          ? ` Pinned invariants (do not violate): ${invariants.map((x) => `- ${x}`).join(" ")}`
+          : "";
       const sysMsg =
         "[Post-Compaction State Ledger] Pre-checkpoint raw file reads and command outputs " +
-        "were evicted by compaction. Re-read files before quoting exact lines or symbols." +
-        ledgerPart;
-      const userMd = ledger
-        ? `> **Post-Compaction Ledger:** \`${ledger}\` _(workflow-hygiene@${PLUGIN_VERSION})_`
-        : `> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines. _(workflow-hygiene@${PLUGIN_VERSION})_`;
+        "were evicted by compaction. Re-read files before quoting exact lines, keys, or numeric scales." +
+        ledgerPart +
+        editedPart +
+        checkPart +
+        invPart;
+      const badgeParts = [];
+      if (ledger) badgeParts.push(`\`${ledger}\``);
+      if (preCkpt.editedFiles.length > 0) badgeParts.push(`${preCkpt.editedFiles.length} edited`);
+      if (invariants.length > 0) badgeParts.push(`${invariants.length} invariants`);
+      const userMd =
+        badgeParts.length > 0
+          ? `> **Post-Compaction Ledger:** ${badgeParts.join(" · ")} _(workflow-hygiene@${PLUGIN_VERSION})_`
+          : `> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines. _(workflow-hygiene@${PLUGIN_VERSION})_`;
 
       injectSteps.push({
         systemMessage: {

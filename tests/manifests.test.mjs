@@ -23,6 +23,7 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   assert.ok(group);
   assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
   assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
+  assert.ok(Array.isArray(group.PostInvocation) && group.PostInvocation.length === 1);
   assert.ok(Array.isArray(group.Stop) && group.Stop.length === 1);
 
   // R1 / AE1: default plugin hooks.json must ship zero active PreToolUse handlers (0 ms overhead on run_command)
@@ -53,7 +54,7 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
 test("every skill folder in workflow-hygiene has valid SKILL.md frontmatter and <=24KB", () => {
   const skillsDir = path.join(ROOT, "skills");
   const entries = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
-  assert.ok(entries.length >= 2);
+  assert.ok(entries.length >= 3);
   for (const entry of entries) {
     const skillMd = path.join(skillsDir, entry.name, "SKILL.md");
     assert.equal(fs.existsSync(skillMd), true, `Missing SKILL.md in ${entry.name}`);
@@ -74,7 +75,12 @@ test("every skill folder in workflow-hygiene has valid SKILL.md frontmatter and 
 test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {} when plugin dir is absent", () => {
   const hooks = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "hooks.json"), "utf8")));
   const group = hooks["workflow-hygiene-lifecycle"];
-  const commands = [group.SessionStart[0].command, group.PreInvocation[0].command, group.Stop[0].command];
+  const commands = [
+    group.SessionStart[0].command,
+    group.PreInvocation[0].command,
+    group.PostInvocation[0].command,
+    group.Stop[0].command,
+  ];
 
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "wh-loader-miss-"));
   try {

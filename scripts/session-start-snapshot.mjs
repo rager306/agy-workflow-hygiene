@@ -13,7 +13,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isSubagentPayload, isWslUncPath, readJsonFileSafe, readPluginVersion, stripBom } from "./host-compat.mjs";
+import {
+  isPluginInstalled,
+  isSubagentPayload,
+  isWslUncPath,
+  readJsonFileSafe,
+  readPluginVersion,
+  stripBom,
+} from "./host-compat.mjs";
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
@@ -302,11 +309,26 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   return { text, badge };
 }
 
-export function handleSessionStart(payload, env = process.env) {
-  if (env.AGY_WORKFLOW_HYGIENE_SNAPSHOT === "0" || env.AGY_WORKFLOW_HYGIENE_SNAPSHOT === "off") {
+export function handleSessionStart(payload, env = process.env, opts = {}) {
+  const mode = String(env.AGY_WORKFLOW_HYGIENE_SNAPSHOT || "")
+    .trim()
+    .toLowerCase();
+  if (mode === "0" || mode === "off") {
     return {};
   }
   if (isSubagentPayload(payload)) return {};
+
+  // Avoid duplicate Turn-0 workspace tree snapshots when `agy-fast` is installed unless forced
+  if (
+    mode !== "force" &&
+    isPluginInstalled("agy-fast", {
+      env,
+      homeDir: opts.homeDir,
+      workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
+    })
+  ) {
+    return {};
+  }
 
   const candidates = [];
   if (Array.isArray(payload?.workspacePaths)) {
@@ -319,7 +341,7 @@ export function handleSessionStart(payload, env = process.env) {
   }
   let snap = null;
   for (const cand of candidates) {
-    snap = buildWorkspaceSnapshot(cand, { env });
+    snap = buildWorkspaceSnapshot(cand, { env, homeDir: opts.homeDir });
     if (snap) break;
   }
   if (!snap) return {};

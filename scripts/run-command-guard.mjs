@@ -219,7 +219,9 @@ export function rewriteCommand(rawCmd, opts = {}) {
 }
 
 /**
- * Antigravity `PreToolUse` handler. Always fails open with `{}`.
+ * Antigravity `PreToolUse` handler. Always emits an explicit `decision`
+ * (`"allow"` on passthrough/fail-open) because Antigravity treats `{}` in
+ * `PreToolUse` as a tool denial.
  * @param {any} payload
  * @param {NodeJS.ProcessEnv} [env]
  * @param {{ isRtkAvailable?: () => boolean }} [opts]
@@ -228,12 +230,12 @@ export function handlePreToolUse(payload, env = process.env, opts = {}) {
   const toolName = String(payload?.toolCall?.name || "")
     .trim()
     .toLowerCase();
-  if (toolName !== "run_command") return {};
+  if (toolName !== "run_command") return { decision: "allow" };
   const cmd = payload?.toolCall?.args?.CommandLine;
-  if (typeof cmd !== "string" || !cmd.trim()) return {};
+  if (typeof cmd !== "string" || !cmd.trim()) return { decision: "allow" };
 
   const rewritten = rewriteCommand(cmd, { env, isRtkAvailable: opts.isRtkAvailable });
-  if (!rewritten) return {};
+  if (!rewritten) return { decision: "allow" };
   return {
     decision: "allow",
     overwrite: {
@@ -244,7 +246,7 @@ export function handlePreToolUse(payload, env = process.env, opts = {}) {
 
 /**
  * Cross-platform inline ESM loader command for global `~/.gemini/config/hooks.json`.
- * Never shell-expands `$PLUGIN_ROOT` and fails open with `{}` if the plugin is removed.
+ * Never shell-expands `$PLUGIN_ROOT` and fails open with `{"decision":"allow"}` if the plugin is removed.
  */
 export function buildGlobalHookCommand() {
   return (
@@ -252,8 +254,8 @@ export function buildGlobalHookCommand() {
     "try{h=o.homedir()}catch(x){}" +
     "for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','workflow-hygiene'):'',h?p.join(h,'.gemini','config','plugins','workflow-hygiene'):'',p.join('.agents','plugins','workflow-hygiene'),'.']){" +
     "if(d){var s=p.resolve(d,'scripts','run-command-guard.mjs');" +
-    "if(f.existsSync(s)&&f.existsSync(p.resolve(d,'plugin.json'))){hit=1;import(u.pathToFileURL(s).href).then(function(m){m.runCli('pre-tool-use')}).catch(function(){process.stdout.write('{}')});break;}}}" +
-    "if(hit===0)process.stdout.write('{}')\""
+    "if(f.existsSync(s)&&f.existsSync(p.resolve(d,'plugin.json'))){hit=1;import(u.pathToFileURL(s).href).then(function(m){m.runCli('pre-tool-use')}).catch(function(){process.stdout.write(JSON.stringify({decision:'allow'}))});break;}}}" +
+    "if(hit===0)process.stdout.write(JSON.stringify({decision:'allow'}))\""
   );
 }
 
@@ -388,7 +390,7 @@ export function runCli(modeArg, restArgs = []) {
       process.stdout.write(`${JSON.stringify(out)}\n`);
       return 0;
     } catch {
-      process.stdout.write("{}\n");
+      process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
       return 0;
     }
   }

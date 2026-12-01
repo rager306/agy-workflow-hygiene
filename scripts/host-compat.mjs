@@ -111,6 +111,68 @@ export function isSubagentPayload(payload) {
 }
 
 /**
+ * Resolve the canonical root session ID across parent, subagent, and /swarm hook payloads.
+ * @param {any} payload
+ * @returns {string}
+ */
+export function resolveSharedSessionId(payload) {
+  for (const key of [
+    "rootConversationId",
+    "root_conversation_id",
+    "parentConversationId",
+    "parent_conversation_id",
+    "conversationId",
+    "conversation_id",
+  ]) {
+    const val = payload?.[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+/**
+ * Attach a clean EPIPE handler on `process.stdout` for CLI entrypoints so piping
+ * into bounded consumers (`head`, `jq`) never emits an unhandled stack trace.
+ */
+export function attachStdoutEpipeHandler() {
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(0);
+    throw err;
+  });
+}
+
+/**
+ * Check whether another Antigravity plugin (by manifest folder name) is installed
+ * globally or in any of the active workspace `.agents/plugins/` directories.
+ * @param {string} pluginName
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string, workspacePaths?: string[] }} [opts]
+ * @returns {boolean}
+ */
+export function isPluginInstalled(pluginName, opts = {}) {
+  if (!pluginName || typeof pluginName !== "string") return false;
+  const clean = pluginName.trim();
+  if (!clean || /[/\\]/.test(clean) || clean === "." || clean === "..") return false;
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const candidates = [path.join(resolveGeminiConfigDir({ env, homeDir }), "plugins", clean, "plugin.json")];
+  if (Array.isArray(opts.workspacePaths)) {
+    for (const ws of opts.workspacePaths) {
+      if (typeof ws === "string" && ws.trim() && !isWslUncPath(ws.trim())) {
+        candidates.push(path.join(path.resolve(ws.trim()), ".agents", "plugins", clean, "plugin.json"));
+      }
+    }
+  }
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return true;
+    } catch {
+      // ignore unreadable probe
+    }
+  }
+  return false;
+}
+
+/**
  * Resolve the `.gemini` root directory, honoring `GEMINI_HOME` when set.
  * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
  * @returns {string}
