@@ -51,7 +51,45 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   assert.match(rules, /\*\*R8 —/);
 });
 
-test("every skill folder in workflow-hygiene has valid SKILL.md frontmatter and <=24KB", () => {
+function assertStrictYamlFrontmatter(frontmatter, label) {
+  const lines = frontmatter.split(/\r?\n/);
+  let blockIndent = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (blockIndent >= 0) {
+      if (indent > blockIndent) continue;
+      blockIndent = -1;
+    }
+    const kv = /^([ \t]*)([A-Za-z0-9_-]+):(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[2];
+    const rawVal = (kv[3] ?? "").trim();
+    if (!rawVal) continue;
+    if (/^[>|][+-]?\d*$/.test(rawVal) || /^[>|]\d+[+-]?$/.test(rawVal)) {
+      blockIndent = kv[1].length;
+      continue;
+    }
+    const isQuoted =
+      (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) ||
+      (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2);
+    if (isQuoted) continue;
+    assert.equal(
+      /:(?:\s|$)/.test(rawVal),
+      false,
+      `${label} frontmatter field "${key}" contains unquoted ":" followed by space/EOL (breaks strict YAML parsers such as agy 1.3.5); quote it or use ">-"`,
+    );
+    assert.equal(
+      /\s#/.test(rawVal),
+      false,
+      `${label} frontmatter field "${key}" contains unquoted " #" (treated as YAML comment); quote it or use ">-"`,
+    );
+  }
+}
+
+test("every skill folder in workflow-hygiene has valid strict-YAML SKILL.md frontmatter and <=24KB", () => {
   const skillsDir = path.join(ROOT, "skills");
   const entries = fs.readdirSync(skillsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
   assert.ok(entries.length >= 3);
@@ -62,6 +100,7 @@ test("every skill folder in workflow-hygiene has valid SKILL.md frontmatter and 
     assert.ok(Buffer.byteLength(content, "utf8") <= 24_000, `${entry.name}/SKILL.md exceeds 24KB limit`);
     const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
     assert.ok(fmMatch, `Missing or unclosed YAML frontmatter in ${entry.name}/SKILL.md`);
+    assertStrictYamlFrontmatter(fmMatch[1], `${entry.name}/SKILL.md`);
     const nameMatch = /^name:\s*(.+)$/m.exec(fmMatch[1]);
     assert.ok(nameMatch, `Missing frontmatter name in ${entry.name}/SKILL.md`);
     const parsedName = nameMatch[1]
@@ -70,6 +109,10 @@ test("every skill folder in workflow-hygiene has valid SKILL.md frontmatter and 
       .trim();
     assert.equal(parsedName, entry.name, `Frontmatter name mismatch in ${entry.name}/SKILL.md`);
   }
+  assert.throws(
+    () => assertStrictYamlFrontmatter("name: demo\ndescription: A (CLI, WSL): checks stuff", "fixture"),
+    /unquoted ":"/,
+  );
 });
 
 test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {} when plugin dir is absent", () => {

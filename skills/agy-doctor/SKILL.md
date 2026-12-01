@@ -1,6 +1,11 @@
 ---
 name: agy-doctor
-description: Offline environment diagnostics for Google Antigravity (CLI, IDE, App, WSL): checks 4x custom-agent quota traps, 20K defaultRulesBudget usage, duplicate plugin installs, PreToolUse empty-object deny bugs, non-portable hook commands, and MCP Turn-1 schema bloat. Use when the user asks to diagnose Antigravity setup, plugins, hooks, quota leaks, or Turn-1 context bloat.
+description: >-
+  Offline environment diagnostics for Google Antigravity (CLI, IDE, App, WSL):
+  checks 4x custom-agent quota traps, 20K defaultRulesBudget usage, duplicate
+  plugin installs, PreToolUse empty-object deny bugs, non-portable hook commands,
+  and MCP Turn-1 schema bloat. Use when the user asks to diagnose Antigravity
+  setup, plugins, hooks, quota leaks, or Turn-1 context bloat.
 compatibility: Zero-dependency Node.js >= 20 ESM. Works on Ubuntu CLI, Windows Antigravity IDE/App, and WSL.
 ---
 

@@ -57,5 +57,7 @@ Host-local rule overrides belong in `~/.gemini/config/AGENTS.md` or `~/.gemini/c
 ```bash
 biome ci --error-on-warnings .
 node --test
-agy plugin validate --strict .
+agy plugin validate .
+# On agy >= 1.5, you can also fail on warnings with:
+# agy plugin validate . --strict
 ```

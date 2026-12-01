@@ -2,6 +2,13 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.6.2] - 2026-12-01
+
+### Fixed
+- Converted `skills/agy-doctor/SKILL.md` `description` to a YAML folded block scalar (`>-`) so strict YAML parsers (including `agy` CLI `1.3.5` on Windows) do not silently drop the skill on unquoted `: `.
+- Added strict YAML frontmatter scalar regression checks to `tests/manifests.test.mjs`.
+- Updated `README.md` validation command to portable `agy plugin validate .` with an `agy >= 1.5` note for `--strict`.
+
 ## [2.6.1] - 2026-12-01
 
 ### Fixed
