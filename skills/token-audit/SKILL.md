@@ -24,11 +24,13 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    ```
 
    Optional flags:
-   - `--sessions N`: number of most recent conversations to analyze (default `10`).
+   - `--sessions N`: number of most recent conversations to analyze (default `10`, or `500` when `--days` is set).
+   - `--days N`: restrict scan to transcripts modified within the last `N` days (e.g. `--days 7`).
    - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`).
    - `--brain-dir PATH`: override transcript root explicitly.
    - `--conversation ID`: audit a single conversation ID (also reports Q1–Q4 `avg cache_read/turn` quartiles and checkpoint count).
    - `--root-only`: exclude spawned subagent conversations from aggregate metrics.
+   - `--json`: emit structured JSON output instead of Markdown summary.
    - `--no-skill-check`: skip scanning skill directories for duplicates and Turn-1 skill footprint.
    - `--no-mcp-check`: skip scanning global `mcp_config.json` for unused enabled MCP servers.
 

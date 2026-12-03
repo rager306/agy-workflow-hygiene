@@ -129,6 +129,7 @@ test("anti-amnesia post-compaction ledger injects pinned invariants, pre-checkpo
     fs.writeFileSync(liveTp, `${liveRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
     const livePre = extractPreCheckpointContext(liveTp, 6, ws);
     assert.deepEqual(livePre.editedFiles, ["src/auth.mjs"]);
+    assert.deepEqual(livePre.recentReads, ["src/auth.mjs"]);
     assert.equal(livePre.lastCheck, "Live FIFO tests: passed");
 
     const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") };
@@ -167,11 +168,12 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     );
     fs.writeFileSync(path.join(cfgDir, "plugins", "demo-plugin", "agents", "expensive.md"), "# custom agent\n");
 
-    // Bad hooks.json with PreToolUse empty {} fallback and $PLUGIN_ROOT
+    // Bad hooks.json with PreToolUse empty {} fallback, $PLUGIN_ROOT, and grouped SessionStart (#1096)
     fs.writeFileSync(
       path.join(cfgDir, "plugins", "demo-plugin", "hooks.json"),
       JSON.stringify({
         bad: {
+          SessionStart: [{ hooks: [{ type: "command", command: "node -e \"process.stdout.write('{}')\"" }] }],
           PreToolUse: [
             {
               matcher: "run_command",
@@ -186,21 +188,25 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     // Oversized always_on rules (> 20K tokens => > 80KB)
     fs.writeFileSync(path.join(ws, "AGENTS.md"), "rule ".repeat(17_000), "utf8");
 
-    // 6 enabled MCP servers
+    // 6 enabled MCP servers + 1 orphaned cache dir
     const mcpServers = {};
     for (let i = 1; i <= 6; i += 1) mcpServers[`srv${i}`] = { command: "node", args: ["s.js"] };
     fs.writeFileSync(path.join(cfgDir, "mcp_config.json"), JSON.stringify({ mcpServers }));
+    fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "mcp", "orphaned-srv"), { recursive: true });
+    fs.writeFileSync(path.join(geminiHome, "antigravity-cli", "mcp", "orphaned-srv", "tool.json"), "{}");
 
     const report = runDoctor({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp, workspace: ws });
     const codes = new Set(report.findings.map((f) => f.code));
     assert.equal(codes.has("duplicate-plugin"), true);
     assert.equal(codes.has("custom-agent-4x-quota"), true);
     assert.equal(codes.has("rules-budget-exceeded"), true);
+    assert.equal(codes.has("hooks-grouped-lifecycle-error"), true);
     assert.equal(codes.has("pretooluse-empty-object-deny"), true);
     assert.equal(codes.has("hook-plugin-root-var"), true);
     assert.equal(codes.has("hook-nonportable-shell"), true);
+    assert.equal(codes.has("mcp-stale-cache-dir"), true);
     assert.equal(codes.has("mcp-turn1-footprint"), true);
-    assert.ok(report.summary.counts.ERROR >= 2);
+    assert.ok(report.summary.counts.ERROR >= 3);
 
     // Disabled plugins in config.json must be excluded, and agy-dream SessionStart must NOT trigger snapshot conflict
     fs.mkdirSync(path.join(cfgDir, "plugins", "agy-dream"), { recursive: true });

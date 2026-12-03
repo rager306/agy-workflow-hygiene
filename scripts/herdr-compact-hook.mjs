@@ -440,7 +440,7 @@ export function extractPinnedInvariants(cwd, maxBytes = MAX_INVARIANTS_BYTES) {
  * recently edited file paths and the latest verification command outcome.
  */
 export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd = "") {
-  const empty = { editedFiles: [], lastCheck: null };
+  const empty = { editedFiles: [], recentReads: [], lastCheck: null };
   if (!transcriptPath || !fs.existsSync(transcriptPath) || checkpointStep < 0) return empty;
   try {
     const st = fs.statSync(transcriptPath);
@@ -469,10 +469,16 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
     }
 
     const editedSet = new Set();
+    const readMap = new Map();
     const pendingCalls = [];
     let lastCheck = null;
     const normWs = cwd ? path.resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "") : "";
     const normWsLower = normWs.toLowerCase();
+    const toRel = (rawPath) => {
+      const norm = rawPath.replace(/\\/g, "/");
+      const matchesWs = normWs && norm.toLowerCase().startsWith(`${normWsLower}/`);
+      return matchesWs ? norm.slice(normWs.length + 1) : path.basename(norm);
+    };
 
     for (const rawLine of text.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
@@ -495,11 +501,19 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
           let verifyLabel = "";
           if (EDIT_TOOLS.has(name)) {
             const rawPath = String(args?.Path || args?.TargetFile || args?.path || "").trim();
-            if (rawPath) {
-              const norm = rawPath.replace(/\\/g, "/");
-              const matchesWs = normWs && norm.toLowerCase().startsWith(`${normWsLower}/`);
-              const rel = matchesWs ? norm.slice(normWs.length + 1) : path.basename(norm);
-              editedSet.add(rel);
+            if (rawPath) editedSet.add(toRel(rawPath));
+          } else if (name === "read_file" || name === "view_file") {
+            const rawPath = String(args?.Path || args?.AbsolutePath || args?.path || "").trim();
+            if (rawPath && !/[\\/]\.system_generated[\\/]/.test(rawPath)) {
+              const rel = toRel(rawPath);
+              const sLine = Number(args?.StartLine);
+              const eLine = Number(args?.EndLine);
+              const span =
+                Number.isFinite(sLine) && sLine > 0 && Number.isFinite(eLine) && eLine >= sLine
+                  ? `${rel}:L${sLine}-L${eLine}`
+                  : rel;
+              readMap.delete(rel);
+              readMap.set(rel, span);
             }
           } else if (name === "run_command") {
             const cmd = String(args?.CommandLine || args?.command || "").trim();
@@ -530,7 +544,8 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
     }
 
     const editedFiles = [...editedSet].slice(-MAX_PRE_CKPT_FILES);
-    return { editedFiles, lastCheck };
+    const recentReads = [...readMap.values()].slice(-5);
+    return { editedFiles, recentReads, lastCheck };
   } catch {
     return empty;
   }
@@ -664,6 +679,8 @@ export function handlePreInvocation(payload, env = process.env) {
         preCkpt.editedFiles.length > 0
           ? ` Pre-checkpoint edited files (re-read before further edits): ${preCkpt.editedFiles.join(", ")}.`
           : "";
+      const readsPart =
+        preCkpt.recentReads.length > 0 ? ` Recent working-set spans: ${preCkpt.recentReads.join(", ")}.` : "";
       const checkPart = preCkpt.lastCheck ? ` Last verification before checkpoint: ${preCkpt.lastCheck}.` : "";
       const invPart =
         invariants.length > 0
@@ -674,6 +691,7 @@ export function handlePreInvocation(payload, env = process.env) {
         "were evicted by compaction. Re-read files before quoting exact lines, keys, or numeric scales." +
         ledgerPart +
         editedPart +
+        readsPart +
         checkPart +
         invPart;
       const badgeParts = [];

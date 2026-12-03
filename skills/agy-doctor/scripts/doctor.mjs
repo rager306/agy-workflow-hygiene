@@ -10,6 +10,7 @@
  *   - MCP Turn-1 schema footprint bloat
  */
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,10 @@ export const RULES_BUDGET_TOKENS = 20_000;
 export const RULES_WARN_TOKENS = 15_000;
 export const MCP_SERVERS_WARN = 6;
 export const MCP_SCHEMAS_WARN = 60;
+export const MCP_SCHEMA_BYTES_WARN = 50_000;
+
+const FLAT_LIFECYCLE_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
+const GROUPED_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 
 function listMdFiles(dir) {
   if (!dir || !fs.existsSync(dir)) return [];
@@ -51,7 +56,7 @@ function listPluginDirs(rootDir, disabledNames = new Set()) {
   const out = [];
   try {
     for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       const full = path.join(rootDir, ent.name);
       const manifest = readJsonFileSafe(path.join(full, "plugin.json"));
       if (manifest && typeof manifest === "object") {
@@ -128,6 +133,22 @@ function auditHooksFile(filePath, findings) {
     for (const [eventName, entries] of Object.entries(group)) {
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
+        if (FLAT_LIFECYCLE_EVENTS.has(eventName) && Array.isArray(entry?.hooks) && typeof entry?.command !== "string") {
+          findings.push({
+            severity: "ERROR",
+            code: "hooks-grouped-lifecycle-error",
+            target: filePath,
+            message: `${groupName}.${eventName} uses grouped {"hooks":[...]} syntax; Antigravity requires flat command handlers for ${eventName} and drops the entire hooks.json on parse error.`,
+          });
+        }
+        if (GROUPED_TOOL_EVENTS.has(eventName) && typeof entry?.command === "string" && !Array.isArray(entry?.hooks)) {
+          findings.push({
+            severity: "ERROR",
+            code: "hooks-flat-tool-event-error",
+            target: filePath,
+            message: `${groupName}.${eventName} uses flat command syntax; Antigravity requires grouped {"matcher":...,"hooks":[...]} handlers for ${eventName}.`,
+          });
+        }
         if (typeof entry?.command === "string") {
           checkCommand(eventName, entry.command, groupName);
         }
@@ -302,7 +323,10 @@ export function runDoctor(opts = {}) {
       }
     }
   }
-  const uniqueSchemas = new Set();
+  const configuredServers = new Set(hasMcpConfig ? Object.keys(mcpCfg.mcpServers) : []);
+  const uniqueSchemas = new Map();
+  const staleCacheDirs = [];
+  const seenStaleDirs = new Set();
   const mcpRoots = new Set();
   if (env.ANTIGRAVITY_APP_DATA_DIR) {
     mcpRoots.add(path.join(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR), "mcp"));
@@ -315,15 +339,50 @@ export function runDoctor(opts = {}) {
     try {
       for (const srv of fs.readdirSync(mcpDir, { withFileTypes: true })) {
         if (!srv.isDirectory()) continue;
+        const srvPath = path.join(mcpDir, srv.name);
+        if (hasMcpConfig && !configuredServers.has(srv.name)) {
+          if (!seenStaleDirs.has(srvPath)) {
+            seenStaleDirs.add(srvPath);
+            staleCacheDirs.push({ name: srv.name, path: srvPath });
+          }
+          continue;
+        }
         if (hasMcpConfig && !enabledServers.includes(srv.name)) continue;
-        const files = fs.readdirSync(path.join(mcpDir, srv.name)).filter((f) => f.endsWith(".json"));
-        for (const f of files) uniqueSchemas.add(`${srv.name}/${f}`);
+        const files = fs.readdirSync(srvPath).filter((f) => f.endsWith(".json"));
+        for (const f of files) {
+          const key = `${srv.name}/${f}`;
+          if (uniqueSchemas.has(key)) continue;
+          let size = 0;
+          try {
+            size = fs.statSync(path.join(srvPath, f)).size;
+          } catch {}
+          uniqueSchemas.set(key, size);
+        }
       }
     } catch {
       // ignore unreadable dir
     }
   }
   const cachedToolSchemas = uniqueSchemas.size;
+  let cachedSchemaBytes = 0;
+  for (const sz of uniqueSchemas.values()) cachedSchemaBytes += sz;
+
+  if (staleCacheDirs.length > 0) {
+    findings.push({
+      severity: "WARN",
+      code: "mcp-stale-cache-dir",
+      target: staleCacheDirs[0].path,
+      message: `Found ${staleCacheDirs.length} orphaned MCP schema cache dir(s) not present in mcp_config.json: ${staleCacheDirs.map((d) => d.name).join(", ")}.`,
+    });
+  }
+  if (cachedSchemaBytes >= MCP_SCHEMA_BYTES_WARN) {
+    findings.push({
+      severity: "WARN",
+      code: "mcp-eager-budget-risk",
+      target: path.join(configDir, "mcp_config.json"),
+      message: `Enabled MCP tool schemas total ${(cachedSchemaBytes / 1024).toFixed(1)} KiB (~${Math.ceil(cachedSchemaBytes / 4).toLocaleString()} tok); large eager schema sets risk silent tool eviction under Antigravity ACP (~53 KiB cap).`,
+    });
+  }
   if (enabledServers.length >= MCP_SERVERS_WARN || cachedToolSchemas >= MCP_SCHEMAS_WARN) {
     findings.push({
       severity: "WARN",
@@ -331,6 +390,36 @@ export function runDoctor(opts = {}) {
       target: path.join(configDir, "mcp_config.json"),
       message: `${enabledServers.length} enabled MCP server(s) (${cachedToolSchemas} cached tool schemas) inflate Turn-1 baseline; disable unused servers with \`agy mcp disable <name>\`.`,
     });
+  }
+
+  let usageSummary = null;
+  if (opts.withUsage) {
+    try {
+      const res = spawnSync("agy", ["usage", "--json"], {
+        encoding: "utf8",
+        timeout: 5_000,
+        windowsHide: true,
+      });
+      if (res.status === 0 && res.stdout) {
+        const parsed = JSON.parse(stripBom(res.stdout).trim());
+        const groups = parsed?.command?.data?.groups;
+        if (Array.isArray(groups)) {
+          usageSummary = groups.map((g) => ({
+            name: String(g.name || ""),
+            buckets: Array.isArray(g.buckets)
+              ? g.buckets.map((b) => ({
+                  id: String(b.id || ""),
+                  window: String(b.window || ""),
+                  remainingPct:
+                    typeof b.remaining_fraction === "number" ? Math.round(b.remaining_fraction * 100) : null,
+                }))
+              : [],
+          }));
+        }
+      }
+    } catch {
+      // agy < 1.5.22 or offline — fail open
+    }
   }
 
   const counts = { ERROR: 0, WARN: 0, INFO: 0 };
@@ -351,6 +440,9 @@ export function runDoctor(opts = {}) {
       rulesBudgetTokens: RULES_BUDGET_TOKENS,
       enabledMcpServers: enabledServers.length,
       cachedMcpToolSchemas: cachedToolSchemas,
+      cachedMcpSchemaBytes: cachedSchemaBytes,
+      staleMcpCacheDirs: staleCacheDirs.length,
+      usage: usageSummary,
       counts,
     },
     findings,
@@ -361,9 +453,15 @@ function formatTextReport(report) {
   const s = report.summary;
   const lines = [
     `AGY Environment Doctor (workflow-hygiene@${report.pluginVersion})`,
-    `Plugins: ${s.pluginsInstalled} | Custom agents (4x): ${s.customAgentFiles} | Rules: ~${s.estRuleTokens.toLocaleString()}/${s.rulesBudgetTokens.toLocaleString()} tok (${s.alwaysOnRuleFiles} files) | MCP: ${s.enabledMcpServers} servers (${s.cachedMcpToolSchemas} schemas)`,
+    `Plugins: ${s.pluginsInstalled} | Custom agents (4x): ${s.customAgentFiles} | Rules: ~${s.estRuleTokens.toLocaleString()}/${s.rulesBudgetTokens.toLocaleString()} tok (${s.alwaysOnRuleFiles} files) | MCP: ${s.enabledMcpServers} servers (${s.cachedMcpToolSchemas} schemas, ${(s.cachedMcpSchemaBytes / 1024).toFixed(1)} KiB)`,
     `Findings: ${s.counts.ERROR} ERROR, ${s.counts.WARN} WARN, ${s.counts.INFO} INFO`,
   ];
+  if (Array.isArray(s.usage) && s.usage.length > 0) {
+    const parts = s.usage.map(
+      (g) => `${g.name}: ${g.buckets.map((b) => `${b.window}=${b.remainingPct ?? "?"}%`).join(", ")}`,
+    );
+    lines.push(`Quota (agy usage): ${parts.join(" | ")}`);
+  }
   if (report.findings.length === 0) {
     lines.push("Status: OK — no Antigravity configuration or quota footguns detected.");
   } else {
@@ -376,11 +474,12 @@ function formatTextReport(report) {
 }
 
 export function parseArgs(argv) {
-  const opts = { json: false, strict: false, workspace: "" };
+  const opts = { json: false, strict: false, withUsage: false, workspace: "" };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
     else if (a === "--strict") opts.strict = true;
+    else if (a === "--with-usage") opts.withUsage = true;
     else if (a === "--workspace") {
       if (i + 1 >= argv.length) throw new Error("Missing value for --workspace");
       opts.workspace = argv[++i];
@@ -404,12 +503,12 @@ export function runCli(argv = process.argv.slice(2)) {
   }
   if (opts.help) {
     process.stdout.write(
-      `Usage: node doctor.mjs [--workspace <dir>] [--json] [--strict]\n` +
+      `Usage: node doctor.mjs [--workspace <dir>] [--json] [--strict] [--with-usage]\n` +
         `Audits Antigravity plugins, 4x custom agents, 20K rules budget, hooks, and MCP Turn-1 footprint.\n`,
     );
     return 0;
   }
-  const report = runDoctor({ workspace: opts.workspace || process.cwd() });
+  const report = runDoctor({ workspace: opts.workspace || process.cwd(), withUsage: opts.withUsage });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {

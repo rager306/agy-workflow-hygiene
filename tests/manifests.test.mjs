@@ -22,6 +22,9 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   const group = hooks["workflow-hygiene-lifecycle"];
   assert.ok(group);
   assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
+  assert.ok(Array.isArray(group.PostToolUse) && group.PostToolUse.length === 1);
+  assert.equal(group.PostToolUse[0].matcher, "run_command");
+  assert.ok(Array.isArray(group.PostToolUse[0].hooks) && group.PostToolUse[0].hooks.length === 1);
   assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
   assert.ok(Array.isArray(group.PostInvocation) && group.PostInvocation.length === 1);
   assert.ok(Array.isArray(group.Stop) && group.Stop.length === 1);
@@ -120,6 +123,7 @@ test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {}
   const group = hooks["workflow-hygiene-lifecycle"];
   const commands = [
     group.SessionStart[0].command,
+    group.PostToolUse[0].hooks[0].command,
     group.PreInvocation[0].command,
     group.PostInvocation[0].command,
     group.Stop[0].command,

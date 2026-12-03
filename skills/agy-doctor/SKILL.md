@@ -20,8 +20,9 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
 3. **Duplicate Plugin Discovery (`#1937`)**: Flags plugins installed in more than one discovery root (`~/.gemini/config/plugins`, surface-specific `plugins/`, or `.agents/plugins/`).
 4. **Hook Protocol & Cross-Platform Safety**:
    - Flags `PreToolUse` fail-open handlers that emit `{}` without an explicit `"decision"` (Antigravity treats `{}` in `PreToolUse` as `deny`).
+   - Flags grouped `{"hooks":[...]}` entries inside flat lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) or flat handlers inside `PreToolUse`/`PostToolUse` (schema mismatch drops the entire `hooks.json`).
    - Flags shell-expanded `$PLUGIN_ROOT` / `${PLUGIN_ROOT}` and `python3`/`.sh` commands that fail on Windows `cmd /c`.
-5. **MCP Turn-1 Footprint**: Counts enabled MCP servers in `mcp_config.json` and cached tool schemas under `<appDataDir>/mcp/`.
+5. **MCP Turn-1 Footprint & Cache Hygiene**: Counts enabled MCP servers in `mcp_config.json`, cached tool schemas and total byte size (`>50 KiB` ACP eager eviction risk), and orphaned cache directories under `<appDataDir>/mcp/`.
 
 ## Run
 
@@ -35,6 +36,7 @@ Flags:
 - `--workspace <dir>`: Workspace root to include in rule, agent, and hook checks (defaults to current working directory).
 - `--json`: Emit machine-readable JSON summary and findings.
 - `--strict`: Exit `1` if any `ERROR` finding is present (default exit `0`).
+- `--with-usage`: Also query `agy usage --json` (`agy >= 1.5.22`, fail-open) to display remaining 5h/weekly quota pools.
 
 ## Interpreting Output
 

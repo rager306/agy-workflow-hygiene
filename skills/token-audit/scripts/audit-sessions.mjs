@@ -333,10 +333,12 @@ export function findTranscripts({
   brainDir = null,
   surface = "all",
   sessions = 10,
+  days = null,
   conversation = null,
   rootOnly = false,
   env = process.env,
   homeDir,
+  nowMs = Date.now(),
 } = {}) {
   const roots = discoverBrainDirs({ brainDir, surface, env, homeDir });
   if (conversation) {
@@ -357,6 +359,7 @@ export function findTranscripts({
     return [];
   }
 
+  const minMtimeMs = typeof days === "number" && Number.isFinite(days) && days > 0 ? nowMs - days * 86_400_000 : 0;
   const found = [];
   for (const root of roots) {
     let entries;
@@ -371,6 +374,7 @@ export function findTranscripts({
       try {
         const st = fs.statSync(tpath);
         if (st.isFile()) {
+          if (minMtimeMs > 0 && st.mtimeMs < minMtimeMs) continue;
           if (rootOnly && isSubagentTranscript(tpath)) continue;
           found.push({ surface: root.surface, path: tpath, mtimeMs: st.mtimeMs });
         }
@@ -894,6 +898,15 @@ export function formatReport(r, opts = {}) {
         .map(([k, v]) => `${k}=${v}`)
         .join(", ")}`,
     );
+    const xhighCount = [...r.subagentModels.entries()]
+      .filter(([k]) => /xhigh/i.test(k))
+      .reduce((acc, [, v]) => acc + v, 0);
+    if (xhighCount > 0 && r.subagentStats.sessions > 0) {
+      const pct = Math.round((100 * xhighCount) / r.subagentStats.sessions);
+      lines.push(
+        `  - Subagent xhigh risk: ${xhighCount}/${r.subagentStats.sessions} (${pct}%) ran on xhigh (prefer flash/high for routine subagents/swarm workers to avoid mid-turn cache collapses)`,
+      );
+    }
   }
   if (r.rootTurn1Tokens.length > 0) {
     const maxT1 = r.rootTurn1Tokens.reduce((m, v) => Math.max(m, v), 0);
@@ -1067,6 +1080,13 @@ export function formatReport(r, opts = {}) {
   if (opts.mcpConfig) {
     const mcp = opts.mcpConfig;
     lines.push(`- Global MCP servers: ${mcp.enabled.length} enabled, ${mcp.disabled.length} disabled`);
+    if (r.mcpServerCalls?.size > 0) {
+      lines.push(
+        `  - MCP calls in window: ${topEntries(r.mcpServerCalls, 8)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ")}`,
+      );
+    }
     const unusedMcp = mcp.enabled.filter((srv) => (r.mcpServerCalls?.get(srv) || 0) === 0);
     if (unusedMcp.length > 0) {
       lines.push(
@@ -1077,26 +1097,55 @@ export function formatReport(r, opts = {}) {
   return lines.join("\n");
 }
 
-function parseCliArgs(argv) {
+function toJsonSafe(val) {
+  if (val instanceof Map) return Object.fromEntries([...val.entries()].map(([k, v]) => [k, toJsonSafe(v)]));
+  if (val instanceof Set) return [...val].map(toJsonSafe);
+  if (Array.isArray(val)) return val.map(toJsonSafe);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) out[k] = toJsonSafe(v);
+    return out;
+  }
+  return val;
+}
+
+export function parseCliArgs(argv) {
   const opts = {
     brainDir: null,
     surface: "all",
-    sessions: 10,
+    sessions: null,
+    days: null,
     conversation: null,
     rootOnly: false,
+    json: false,
+    help: false,
     checkSkills: true,
     checkMcp: true,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--brain-dir" && i + 1 < argv.length) {
+    if (a === "--help" || a === "-h") {
+      opts.help = true;
+    } else if (a === "--json") {
+      opts.json = true;
+    } else if (a === "--brain-dir") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --brain-dir");
       opts.brainDir = argv[++i];
-    } else if (a === "--surface" && i + 1 < argv.length) {
+    } else if (a === "--surface") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --surface");
       opts.surface = argv[++i];
-    } else if (a === "--sessions" && i + 1 < argv.length) {
+    } else if (a === "--sessions") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --sessions");
       const parsed = Number.parseInt(argv[++i], 10);
-      opts.sessions = Number.isFinite(parsed) ? Math.max(1, parsed) : 10;
-    } else if (a === "--conversation" && i + 1 < argv.length) {
+      if (!Number.isFinite(parsed) || parsed < 1) throw new Error(`Invalid --sessions value: ${argv[i]}`);
+      opts.sessions = parsed;
+    } else if (a === "--days") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --days");
+      const parsed = Number.parseFloat(argv[++i]);
+      if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`Invalid --days value: ${argv[i]}`);
+      opts.days = parsed;
+    } else if (a === "--conversation") {
+      if (i + 1 >= argv.length) throw new Error("Missing value for --conversation");
       opts.conversation = argv[++i];
     } else if (a === "--root-only") {
       opts.rootOnly = true;
@@ -1104,7 +1153,12 @@ function parseCliArgs(argv) {
       opts.checkSkills = false;
     } else if (a === "--no-mcp-check") {
       opts.checkMcp = false;
+    } else {
+      throw new Error(`Unknown argument: ${a}`);
     }
+  }
+  if (opts.sessions === null) {
+    opts.sessions = opts.days !== null ? 500 : 10;
   }
   return opts;
 }
@@ -1115,7 +1169,19 @@ if (isMain) {
     if (err?.code === "EPIPE") process.exit(0);
     throw err;
   });
-  const opts = parseCliArgs(process.argv.slice(2));
+  let opts;
+  try {
+    opts = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`${err.message}\n`);
+    process.exit(2);
+  }
+  if (opts.help) {
+    process.stdout.write(
+      "Usage: node audit-sessions.mjs [--sessions N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
+    );
+    process.exit(0);
+  }
   const transcripts = findTranscripts(opts);
   if (transcripts.length === 0) {
     process.stderr.write("No Antigravity transcripts found.\n");
@@ -1124,6 +1190,12 @@ if (isMain) {
     const report = auditTranscriptFiles(transcripts);
     const skillInventory = opts.checkSkills ? scanSkillInventory({ env: process.env }) : null;
     const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
-    process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
+    if (opts.json) {
+      process.stdout.write(
+        `${JSON.stringify(toJsonSafe({ pluginVersion: PLUGIN_VERSION, report, skillInventory, mcpConfig }), null, 2)}\n`,
+      );
+    } else {
+      process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
+    }
   }
 }

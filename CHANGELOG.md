@@ -2,6 +2,15 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.7.0] - 2026-12-03
+
+### Added
+- Zero-MCP `PostToolUse` output compressor (`scripts/post-tool-compress.mjs` + `hooks.json` `PostToolUse` on `run_command`) using Antigravity's native `overwriteResult` (`agy >= 1.5.21`, fail-open `{}` on older versions) to fold oversized command outputs (head + diagnostic/error lines + tail) while spilling full logs to bounded `PLUGIN_DATA/spills/`.
+- Working-set `read_file` line-span recovery (`Recent working-set spans`) in `scripts/herdr-compact-hook.mjs` post-compaction ledger to cut post-compaction file re-reads.
+- New `/agy-doctor` checks: `hooks-grouped-lifecycle-error` / `hooks-flat-tool-event-error` (detects `hooks.json` schema errors that drop all hooks), `mcp-stale-cache-dir` (orphaned MCP cache folders), `mcp-eager-budget-risk` (`>50 KiB` schema sets), and opt-in `--with-usage` (`agy usage --json` on `agy >= 1.5.22`).
+- Added `--days N`, `--json`, `--help`, fail-closed CLI flag validation, per-MCP call summary, and subagent `xhigh` cache-risk reporting to `skills/token-audit/scripts/audit-sessions.mjs`.
+- Updated `rules/AGENTS.md` (`R2`, `R6`, `R8`) with `/swarm` brief hygiene, `xhigh` subagent caution, and empty-yield wakeup cache protection.
+
 ## [2.6.2] - 2026-12-01
 
 ### Fixed
