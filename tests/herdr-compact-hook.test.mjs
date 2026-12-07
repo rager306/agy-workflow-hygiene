@@ -74,6 +74,35 @@ test("isPromptReadyAndEmpty detects overlays, drafts, and empty prompts", () => 
     "Allow once  Allow always  esc to cancel",
   ].join("\n");
   assert.equal(isPromptReadyAndEmpty(overlayScreen)[0], false);
+
+  // Active Swarm status banner below an empty prompt box must NOT block auto-compact
+  const swarmEmptyScreen = [
+    "──────────────────────────────",
+    "> Type a message",
+    "──────────────────────────────",
+    "● Swarm(Wave 17A: Legal FTS (proj/0006))",
+    "──────────────────────────────",
+  ].join("\n");
+  assert.equal(isPromptReadyAndEmpty(swarmEmptyScreen)[0], true);
+
+  // Active Swarm status banner below a real unsent user draft MUST still abort
+  const swarmDraftScreen = [
+    "──────────────────────────────",
+    "> wait do not compact yet",
+    "──────────────────────────────",
+    "● Swarm(Wave 17A: Legal FTS (proj/0006))",
+    "──────────────────────────────",
+  ].join("\n");
+  assert.equal(isPromptReadyAndEmpty(swarmDraftScreen)[0], false);
+
+  // If only the Swarm banner frame is visible (e.g., draft pushed bottom rule off-screen), fail CLOSED
+  const bannerOnlyScreen = [
+    "──────────────────────────────",
+    "● Swarm(Wave 17A: Legal FTS (proj/0006))",
+    "──────────────────────────────",
+    "> user typing draft below banner",
+  ].join("\n");
+  assert.equal(isPromptReadyAndEmpty(bannerOnlyScreen)[0], false);
 });
 
 test("isWslUncPath detects Windows WSL UNC paths", () => {
@@ -501,15 +530,15 @@ test("PreInvocation escalates 85% Herdr Context Guard to 100% Soft Boundary clea
       {},
     );
 
-    // Herdr at 85%: emits 0-token Context Guard once, then silent on repeat
+    // Herdr at 85%: emits compact Context Guard once (with NO protobuf-breaking metadata), then silent on repeat
     const herdrEnv = { HERDR_ENV: "1", AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "herdr") };
     const guard = handlePreInvocation(
       { invocationNum: 0, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
       herdrEnv,
     );
     assert.equal(guard.injectSteps?.length, 1);
-    assert.equal(guard.injectSteps[0].systemMessage.systemMessage, "");
-    assert.match(guard.injectSteps[0].systemMessage.metadata.user_markdown, /Context Guard:/);
+    assert.match(guard.injectSteps[0].systemMessage.systemMessage, /\[Context Guard\]/);
+    assert.equal(guard.injectSteps[0].systemMessage.metadata, undefined);
     assert.deepEqual(
       handlePreInvocation(
         { invocationNum: 1, conversationId: "conv-g", transcriptPath: tpath, lastUserInput: "work", cwd: tmp },
@@ -530,6 +559,7 @@ test("PreInvocation escalates 85% Herdr Context Guard to 100% Soft Boundary clea
     );
     assert.equal(soft.injectSteps?.length, 1);
     assert.match(soft.injectSteps[0].systemMessage.systemMessage, /Context Boundary/i);
+    assert.equal(soft.injectSteps[0].systemMessage.metadata, undefined);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -856,11 +886,12 @@ test("v2.4.1 regressions: turn-1 read failure does not emit stale ledger, Stop p
     );
     assert.equal(wsRes.injectSteps?.length, 1);
     assert.match(wsRes.injectSteps[0].systemMessage.systemMessage, /feat\/ws-ledger/);
-    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
-    assert.ok(
-      wsRes.injectSteps[0].systemMessage.metadata.user_markdown.includes(`workflow-hygiene@${manifestVer}`),
-      "Post-Compaction Ledger badge must include dynamic plugin version tag",
+    assert.equal(
+      wsRes.injectSteps[0].systemMessage.metadata,
+      undefined,
+      "injectSteps systemMessage must omit metadata (agy >= 1.5.25 Go protobuf panic regression)",
     );
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
     const hookLog = fs.readFileSync(path.join(dataDir, "state", "hook.log"), "utf8");
     assert.ok(
       hookLog.includes(`[workflow-hygiene@${manifestVer}]`),

@@ -14,9 +14,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  installHookWatchdog,
   isPluginInstalled,
   isSubagentPayload,
   isWslUncPath,
+  readBoundedStdinAsync,
   readJsonFileSafe,
   readPluginVersion,
   stripBom,
@@ -346,21 +348,23 @@ export function handleSessionStart(payload, env = process.env, opts = {}) {
   }
   if (!snap) return {};
 
+  // Omit `metadata` on systemMessage: agy >= 1.5.25 panics with Go protobuf
+  // `type mismatch: cannot convert string to message` when `metadata.user_markdown` is set.
   return {
     injectSteps: [
       {
         systemMessage: {
           systemMessage: snap.text,
-          metadata: { user_markdown: snap.badge },
         },
       },
     ],
   };
 }
 
-export function runCli() {
+export async function runCli() {
+  const stopWatchdog = installHookWatchdog(4_500);
   try {
-    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+    const raw = (await readBoundedStdinAsync()).trim();
     const payload = raw ? JSON.parse(raw) : {};
     const out = handleSessionStart(payload && typeof payload === "object" ? payload : {}, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -368,10 +372,14 @@ export function runCli() {
   } catch {
     process.stdout.write("{}\n");
     return 0;
+  } finally {
+    stopWatchdog();
   }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }

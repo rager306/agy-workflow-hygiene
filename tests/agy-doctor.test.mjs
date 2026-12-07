@@ -188,12 +188,21 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     // Oversized always_on rules (> 20K tokens => > 80KB)
     fs.writeFileSync(path.join(ws, "AGENTS.md"), "rule ".repeat(17_000), "utf8");
 
-    // 6 enabled MCP servers + 1 orphaned cache dir
+    // 6 enabled MCP servers + 1 orphaned cache dir duplicated across CLI & App + 1 plugin-bundled MCP server
     const mcpServers = {};
     for (let i = 1; i <= 6; i += 1) mcpServers[`srv${i}`] = { command: "node", args: ["s.js"] };
     fs.writeFileSync(path.join(cfgDir, "mcp_config.json"), JSON.stringify({ mcpServers }));
     fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "mcp", "orphaned-srv"), { recursive: true });
     fs.writeFileSync(path.join(geminiHome, "antigravity-cli", "mcp", "orphaned-srv", "tool.json"), "{}");
+    fs.mkdirSync(path.join(geminiHome, "antigravity", "mcp", "orphaned-srv"), { recursive: true });
+    fs.writeFileSync(path.join(geminiHome, "antigravity", "mcp", "orphaned-srv", "tool.json"), "{}");
+    fs.mkdirSync(path.join(cfgDir, "plugins", "bundled-mcp-plugin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "bundled-mcp-plugin", "plugin.json"),
+      JSON.stringify({ name: "bundled-mcp-plugin", version: "1.0.0", mcpServers: { docs: { command: "node" } } }),
+    );
+    fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs"), { recursive: true });
+    fs.writeFileSync(path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs", "search.json"), "{}");
 
     const report = runDoctor({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp, workspace: ws });
     const codes = new Set(report.findings.map((f) => f.code));
@@ -205,6 +214,11 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     assert.equal(codes.has("hook-plugin-root-var"), true);
     assert.equal(codes.has("hook-nonportable-shell"), true);
     assert.equal(codes.has("mcp-stale-cache-dir"), true);
+    assert.equal(
+      report.summary.staleMcpCacheDirs,
+      1,
+      "Duplicate stale dirs must deduplicate and skip bundled plugin MCP",
+    );
     assert.equal(codes.has("mcp-turn1-footprint"), true);
     assert.ok(report.summary.counts.ERROR >= 3);
 

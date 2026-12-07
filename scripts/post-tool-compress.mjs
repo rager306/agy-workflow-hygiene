@@ -16,8 +16,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  installHookWatchdog,
+  readBoundedStdinAsync,
   readPluginVersion,
   resolveDataDirs,
+  resolveGeminiHome,
   resolveSharedSessionId,
   sanitizeConvId,
   stripBom,
@@ -26,11 +29,19 @@ import {
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
-export const DEFAULT_MAX_CHARS = 12_000;
-export const DEFAULT_HEAD_LINES = 40;
-export const DEFAULT_TAIL_LINES = 30;
+// Keep default strictly below Antigravity's 10,240-byte offload cliff so inline
+// results AND offloaded `steps/*/output.txt` previews get compressed cleanly.
+export const DEFAULT_MAX_CHARS = 6_000;
+export const DEFAULT_HEAD_LINES = 35;
+export const DEFAULT_TAIL_LINES = 25;
 export const DEFAULT_MAX_DIAGNOSTIC_LINES = 25;
 export const DEFAULT_MAX_SPILLS = 40;
+export const MAX_OFFLOAD_READ_BYTES = 4 * 1024 * 1024;
+
+const ALLOWED_TOOLS = new Set(["run_command", "call_mcp_tool"]);
+const OFFLOAD_FILE_URI_RE =
+  /^The tool's output was truncated due to being too long\.\s+You can find the full output in a file at (file:\/\/[^\r\n"'<>]+?\/output\.txt)(?=[.\s"'<>]|$)/i;
+const OFFLOAD_LAYOUT_RE = /(?:^|[\\/])brain[\\/]([^\\/]+)[\\/]\.system_generated[\\/]steps[\\/]\d+[\\/]output\.txt$/i;
 
 const DIAGNOSTIC_LINE_RE =
   /(?:^|\b)(?:[A-Za-z]*error(?:\[|:|\s)|failed|failure|panic|exception|fatal|traceback|command exited with code [1-9]\d*|not ok \d+|test result:\s*FAILED|FAIL\b|ERR!)/i;
@@ -178,33 +189,106 @@ export function compressToolResult(rawText, opts = {}) {
   return finalText;
 }
 
+function extractResultString(payload) {
+  for (const val of [payload?.result, payload?.toolResult, payload?.output]) {
+    if (typeof val === "string" && val.length > 0) return val;
+    if (val && typeof val === "object") {
+      for (const k of ["output", "content", "text", "stdout"]) {
+        if (typeof val[k] === "string" && val[k].length > 0) return val[k];
+      }
+    }
+  }
+  return "";
+}
+
+function isPathWithinRoot(candidateReal, rootPath) {
+  if (!rootPath) return false;
+  try {
+    const rootReal = fs.realpathSync(rootPath);
+    const rel = path.relative(rootReal, candidateReal);
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * When Antigravity offloads a >10 KiB tool result to `steps/<N>/output.txt` before
+ * invoking `PostToolUse`, safely read that trusted spill file (anchored preamble,
+ * non-symlink, matching `brain/<convId>/.system_generated/steps/<N>/output.txt`
+ * under `.gemini` or `ANTIGRAVITY_APP_DATA_DIR`, <= 4 MiB) so we can surface
+ * omitted middle errors directly and prevent extra `spill_rereads` turns.
+ */
+export function readTrustedAntigravityOffload(rawResult, env = process.env, opts = {}, payload = null) {
+  const m = OFFLOAD_FILE_URI_RE.exec(String(rawResult ?? "").trimStart());
+  if (!m) return null;
+  let filePath;
+  try {
+    const safeUri = m[1].replace(/ /g, "%20");
+    filePath = fileURLToPath(safeUri);
+  } catch {
+    return null;
+  }
+  if (!filePath) return null;
+  try {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+
+    const real = fs.realpathSync(filePath);
+    if (path.basename(real).toLowerCase() !== "output.txt") return null;
+    const layoutMatch = OFFLOAD_LAYOUT_RE.exec(real);
+    if (!layoutMatch) return null;
+
+    const payloadConvId = String(payload?.conversationId || "").trim();
+    if (payloadConvId && layoutMatch[1].toLowerCase() !== payloadConvId.toLowerCase()) {
+      return null;
+    }
+
+    const st = fs.statSync(real);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_OFFLOAD_READ_BYTES) return null;
+
+    const trustedRoots = [resolveGeminiHome({ env, homeDir: opts.homeDir })];
+    if (env.ANTIGRAVITY_APP_DATA_DIR) trustedRoots.push(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR));
+    if (opts.trustedOffloadRoot) trustedRoots.push(path.resolve(opts.trustedOffloadRoot));
+    if (!trustedRoots.some((root) => isPathWithinRoot(real, root))) return null;
+
+    return {
+      spillPath: real,
+      rawText: stripBom(fs.readFileSync(real, "utf8")),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function handlePostToolUse(payload, env = process.env, opts = {}) {
   try {
     if (!parseBoolEnv(env.AGY_POSTTOOL_COMPRESS, true)) return {};
     const toolName = String(payload?.toolCall?.name || "").trim();
-    if (toolName && toolName !== "run_command") return {};
+    if (toolName && !ALLOWED_TOOLS.has(toolName)) return {};
 
-    const rawResult =
-      typeof payload?.result === "string"
-        ? payload.result
-        : typeof payload?.toolResult === "string"
-          ? payload.toolResult
-          : "";
-    if (!rawResult) return {};
+    const inlineResult = extractResultString(payload);
+    if (!inlineResult) return {};
 
     const maxChars = parseIntClamped(env.AGY_POSTTOOL_MAX_CHARS, DEFAULT_MAX_CHARS, 2_000, 100_000);
-    if (rawResult.length <= maxChars) return {};
+    const offload = readTrustedAntigravityOffload(inlineResult, env, opts, payload);
+    const sourceText = offload ? offload.rawText : inlineResult;
+    if (sourceText.length <= maxChars) return {};
 
     const headLines = parseIntClamped(env.AGY_POSTTOOL_HEAD_LINES, DEFAULT_HEAD_LINES, 5, 200);
     const tailLines = parseIntClamped(env.AGY_POSTTOOL_TAIL_LINES, DEFAULT_TAIL_LINES, 5, 200);
     const maxSpills = parseIntClamped(env.AGY_POSTTOOL_MAX_SPILLS, DEFAULT_MAX_SPILLS, 5, 200);
 
-    const spillDir =
-      opts.spillDir ||
-      String(env.AGY_POSTTOOL_SPILL_DIR || "").trim() ||
-      path.join(resolveDataDirs(env).baseDir, "spills");
-    const spillPath = persistSpill(spillDir, rawResult, payload, maxSpills);
-    const compressed = compressToolResult(rawResult, {
+    let spillPath = offload ? offload.spillPath : "";
+    if (!spillPath) {
+      const spillDir =
+        opts.spillDir ||
+        String(env.AGY_POSTTOOL_SPILL_DIR || "").trim() ||
+        path.join(resolveDataDirs(env).baseDir, "spills");
+      spillPath = persistSpill(spillDir, sourceText, payload, maxSpills);
+    }
+
+    const compressed = compressToolResult(sourceText, {
       maxChars,
       headLines,
       tailLines,
@@ -217,9 +301,9 @@ export function handlePostToolUse(payload, env = process.env, opts = {}) {
   }
 }
 
-function readStdinPayload() {
+async function readStdinPayloadAsync() {
   try {
-    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+    const raw = (await readBoundedStdinAsync()).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -228,13 +312,16 @@ function readStdinPayload() {
   }
 }
 
-export function runCli() {
+export async function runCli() {
+  const stopWatchdog = installHookWatchdog(4_500, "{}");
   try {
-    const payload = readStdinPayload();
+    const payload = await readStdinPayloadAsync();
     const out = handlePostToolUse(payload, process.env);
     process.stdout.write(JSON.stringify(out));
   } catch {
     process.stdout.write("{}");
+  } finally {
+    stopWatchdog();
   }
 }
 

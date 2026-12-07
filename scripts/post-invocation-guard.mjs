@@ -23,10 +23,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EDIT_TOOLS,
+  installHookWatchdog,
   isSubagentPayload,
   isSubagentTranscript,
   isWslUncPath,
   parseTranscriptToolArgs,
+  readBoundedStdinAsync,
   readJsonFileSafe,
   readPluginVersion,
   resolveDataDirs,
@@ -307,14 +309,12 @@ export function handlePostInvocation(payload, env = process.env) {
       saveGuardState(stateDir, convId, state);
       const sysMsg =
         `[Loop Circuit Breaker] Stopped execution after ${traj.repeatCount} identical consecutive ` +
-        `\`${traj.repeatLabel}\` tool calls. Inspect the root cause before retrying.`;
-      const userMd = `> **Loop Circuit Breaker:** terminated after \`${traj.repeatCount}x\` repeated \`${traj.repeatLabel}\` calls. _(workflow-hygiene@${PLUGIN_VERSION})_`;
+        `\`${traj.repeatLabel}\` tool calls (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: sysMsg,
-              metadata: { user_markdown: userMd },
             },
           },
         ],
@@ -328,13 +328,11 @@ export function handlePostInvocation(payload, env = process.env) {
       const sysMsg =
         `[Loop Circuit Breaker] Detected ${traj.repeatCount} identical consecutive \`${traj.repeatLabel}\` calls. ` +
         `Stop repeating the same call; re-read the target file or error output and switch strategy (auto-terminates at ${terminateAt}).`;
-      const userMd = `> **Loop Guard:** \`${traj.repeatCount}x\` repeated \`${traj.repeatLabel}\` — nudged to change approach. _(workflow-hygiene@${PLUGIN_VERSION})_`;
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: sysMsg,
-              metadata: { user_markdown: userMd },
             },
           },
         ],
@@ -358,13 +356,11 @@ export function handlePostInvocation(payload, env = process.env) {
       const sysMsg =
         "[Verification Gate] Source files were edited without a subsequent test, lint, or typecheck run. " +
         "Run the relevant project check before concluding, or explain explicitly why verification cannot run here.";
-      const userMd = `> **Verification Gate:** nudged once to verify source edits before finishing. _(workflow-hygiene@${PLUGIN_VERSION})_`;
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: sysMsg,
-              metadata: { user_markdown: userMd },
             },
           },
         ],
@@ -377,9 +373,10 @@ export function handlePostInvocation(payload, env = process.env) {
   return {};
 }
 
-export function runCli() {
+export async function runCli() {
+  const stopWatchdog = installHookWatchdog(4_500);
   try {
-    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+    const raw = (await readBoundedStdinAsync()).trim();
     const payload = raw ? JSON.parse(raw) : {};
     const out = handlePostInvocation(payload && typeof payload === "object" ? payload : {}, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -387,10 +384,14 @@ export function runCli() {
   } catch {
     process.stdout.write("{}\n");
     return 0;
+  } finally {
+    stopWatchdog();
   }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }

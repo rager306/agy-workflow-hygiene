@@ -130,6 +130,94 @@ export function resolveSharedSessionId(payload) {
   return "";
 }
 
+export const DEFAULT_MAX_STDIN_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Asynchronously read stdin up to `maxBytes` (default 2 MiB) so the event loop
+ * stays responsive (allowing `installHookWatchdog` timers to fire on stalled or
+ * orphaned Windows pipes and avoiding `EAGAIN` CPU spin loops).
+ * @param {number} [maxBytes]
+ * @returns {Promise<string>}
+ */
+export function readBoundedStdinAsync(maxBytes = DEFAULT_MAX_STDIN_BYTES) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length > 0 ? stripBom(Buffer.concat(chunks).toString("utf8")) : "");
+    };
+    try {
+      process.stdin.on("data", (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        if (total + buf.length >= maxBytes) {
+          const remain = maxBytes - total;
+          if (remain > 0) chunks.push(buf.subarray(0, remain));
+          total = maxBytes;
+          try {
+            process.stdin.pause();
+            process.stdin.destroy();
+          } catch {}
+          finish();
+          return;
+        }
+        chunks.push(buf);
+        total += buf.length;
+      });
+      process.stdin.once("end", finish);
+      process.stdin.once("error", finish);
+      process.stdin.resume();
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
+ * Install an unref'd watchdog timer so orphaned hook subprocesses (notably on
+ * Windows when a parent cmd.exe/bash.exe wrapper is killed on timeout) exit cleanly.
+ * Never keeps a finished process alive.
+ * @param {number} [deadlineMs]
+ * @param {string} [fallbackOutput]
+ * @returns {() => void}
+ */
+export function installHookWatchdog(deadlineMs = 15_000, fallbackOutput = "{}\n") {
+  const startPpid = process.ppid;
+  const hardTimer = setTimeout(
+    () => {
+      try {
+        if (fallbackOutput) process.stdout.write(fallbackOutput);
+      } catch {}
+      process.exit(0);
+    },
+    Math.max(500, deadlineMs),
+  );
+  hardTimer.unref?.();
+
+  let pollTimer = null;
+  if (Number.isInteger(startPpid) && startPpid > 1) {
+    pollTimer = setInterval(() => {
+      if (process.ppid !== startPpid) {
+        process.exit(0);
+      }
+      try {
+        process.kill(startPpid, 0);
+      } catch (err) {
+        if (err?.code !== "EPERM") process.exit(0);
+      }
+    }, 2_000);
+    pollTimer.unref?.();
+  }
+
+  return () => {
+    clearTimeout(hardTimer);
+    if (pollTimer) clearInterval(pollTimer);
+  };
+}
+
 /**
  * Attach a clean EPIPE handler on `process.stdout` for CLI entrypoints so piping
  * into bounded consumers (`head`, `jq`) never emits an unhandled stack trace.

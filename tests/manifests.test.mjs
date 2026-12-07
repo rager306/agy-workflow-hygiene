@@ -23,7 +23,7 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   assert.ok(group);
   assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
   assert.ok(Array.isArray(group.PostToolUse) && group.PostToolUse.length === 1);
-  assert.equal(group.PostToolUse[0].matcher, "run_command");
+  assert.equal(group.PostToolUse[0].matcher, "run_command|call_mcp_tool");
   assert.ok(Array.isArray(group.PostToolUse[0].hooks) && group.PostToolUse[0].hooks.length === 1);
   assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
   assert.ok(Array.isArray(group.PostInvocation) && group.PostInvocation.length === 1);
@@ -40,6 +40,11 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal check for disallowed hook placeholder
   assert.equal(serializedHooks.includes("${PLUGIN_ROOT}"), false);
   assert.equal(serializedHooks.includes("python3"), false);
+  assert.equal(
+    serializedHooks.includes(".agents"),
+    false,
+    "Hooks loader must not fall back to untrusted workspace .agents/plugins",
+  );
 
   const biome = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "biome.json"), "utf8")));
   assert.ok(Array.isArray(biome.files?.includes));

@@ -67,6 +67,8 @@ function listPluginDirs(rootDir, disabledNames = new Set()) {
           name,
           version: typeof manifest.version === "string" ? manifest.version.trim() : "unknown",
           dir: full,
+          isSymbolicLink: ent.isSymbolicLink(),
+          manifest,
         });
       }
     }
@@ -125,6 +127,18 @@ function auditHooksFile(filePath, findings) {
       !/dream-hook/i.test(cmd)
     ) {
       hasSessionStartSnapshot = true;
+    }
+    if (
+      /(?:\b(?:p|path)\.join\(\s*['"]\.agents['"]\s*,\s*['"]plugins['"]|['"]\.agents[\\/]plugins(?:['"\\/]|$)|,\s*['"]\.['"]\s*\])/.test(
+        cmd,
+      )
+    ) {
+      findings.push({
+        severity: "WARN",
+        code: "hooks-untrusted-workspace-fallback",
+        target: filePath,
+        message: `${groupName}.${eventName} falls back to workspace-relative .agents/plugins or '.' (untrusted repos could hijack hook execution when PLUGIN_ROOT is unset).`,
+      });
     }
   };
 
@@ -200,6 +214,7 @@ export function runDoctor(opts = {}) {
       pluginsByName.set(pl.name, list);
     }
   }
+  const platform = opts.platform ?? process.platform;
   for (const [name, dirs] of pluginsByName.entries()) {
     if (dirs.length > 1) {
       findings.push({
@@ -208,6 +223,18 @@ export function runDoctor(opts = {}) {
         target: name,
         message: `Plugin "${name}" installed in ${dirs.length} roots: ${dirs.join(", ")}`,
       });
+    }
+  }
+  if (platform === "win32") {
+    for (const pl of allPlugins) {
+      if (pl.isSymbolicLink) {
+        findings.push({
+          severity: "WARN",
+          code: "windows-plugin-junction",
+          target: pl.dir,
+          message: `Plugin "${pl.name}" is a symlink/NTFS junction on Windows (agy 1.5.25 runtime silently skips directory junctions even though plugin validate passes; install with \`agy plugin install\`).`,
+        });
+      }
     }
   }
 
@@ -324,9 +351,44 @@ export function runDoctor(opts = {}) {
     }
   }
   const configuredServers = new Set(hasMcpConfig ? Object.keys(mcpCfg.mcpServers) : []);
+  const enabledServerSet = new Set(enabledServers);
+  // Also recognize app-level, workspace-level, and plugin-bundled MCP servers so
+  // valid schema caches (e.g. `google-cloud-developer_developer-knowledge`) are neither
+  // falsely flagged as orphaned nor undercounted against the ACP schema budget.
+  const extraMcpConfigs = [path.join(geminiHome, "antigravity", "mcp_config.json")];
+  if (workspace) extraMcpConfigs.push(path.join(workspace, ".agents", "mcp_config.json"));
+  for (const cfgPath of extraMcpConfigs) {
+    const extraCfg = readJsonFileSafe(cfgPath);
+    if (extraCfg?.mcpServers && typeof extraCfg.mcpServers === "object") {
+      for (const [name, cfg] of Object.entries(extraCfg.mcpServers)) {
+        configuredServers.add(name);
+        if (cfg && typeof cfg === "object" && cfg.disabled !== true) enabledServerSet.add(name);
+      }
+    }
+  }
+  for (const pl of allPlugins) {
+    const pluginMcpSources = [
+      pl.manifest?.mcpServers,
+      readJsonFileSafe(path.join(pl.dir, "mcp.json"))?.mcpServers,
+      readJsonFileSafe(path.join(pl.dir, "mcp_config.json"))?.mcpServers,
+      readJsonFileSafe(path.join(pl.dir, ".mcp.json"))?.mcpServers,
+    ];
+    for (const src of pluginMcpSources) {
+      if (!src || typeof src !== "object") continue;
+      for (const [srvName, cfg] of Object.entries(src)) {
+        configuredServers.add(srvName);
+        configuredServers.add(`${pl.name}_${srvName}`);
+        if (!cfg || typeof cfg !== "object" || cfg.disabled !== true) {
+          enabledServerSet.add(srvName);
+          enabledServerSet.add(`${pl.name}_${srvName}`);
+        }
+      }
+    }
+  }
+
   const uniqueSchemas = new Map();
   const staleCacheDirs = [];
-  const seenStaleDirs = new Set();
+  const seenStaleNames = new Set();
   const mcpRoots = new Set();
   if (env.ANTIGRAVITY_APP_DATA_DIR) {
     mcpRoots.add(path.join(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR), "mcp"));
@@ -341,13 +403,13 @@ export function runDoctor(opts = {}) {
         if (!srv.isDirectory()) continue;
         const srvPath = path.join(mcpDir, srv.name);
         if (hasMcpConfig && !configuredServers.has(srv.name)) {
-          if (!seenStaleDirs.has(srvPath)) {
-            seenStaleDirs.add(srvPath);
+          if (!seenStaleNames.has(srv.name)) {
+            seenStaleNames.add(srv.name);
             staleCacheDirs.push({ name: srv.name, path: srvPath });
           }
           continue;
         }
-        if (hasMcpConfig && !enabledServers.includes(srv.name)) continue;
+        if (hasMcpConfig && !enabledServerSet.has(srv.name)) continue;
         const files = fs.readdirSync(srvPath).filter((f) => f.endsWith(".json"));
         for (const f of files) {
           const key = `${srv.name}/${f}`;
@@ -397,7 +459,7 @@ export function runDoctor(opts = {}) {
     try {
       const res = spawnSync("agy", ["usage", "--json"], {
         encoding: "utf8",
-        timeout: 5_000,
+        timeout: 12_000,
         windowsHide: true,
       });
       if (res.status === 0 && res.stdout) {

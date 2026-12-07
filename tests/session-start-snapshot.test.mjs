@@ -91,11 +91,13 @@ test("handleSessionStart skips subagents and honors AGY_WORKFLOW_HYGIENE_SNAPSHO
     const res = handleSessionStart({ cwd: tmp }, {});
     assert.equal(res.injectSteps?.length, 1);
     assert.match(res.injectSteps[0].systemMessage.systemMessage, /\[Workspace Snapshot\]/);
+    assert.equal(res.injectSteps[0].systemMessage.metadata, undefined);
 
     // Unsafe cwd falls back cleanly to valid workspacePaths[0]
     const wsRes = handleSessionStart({ cwd: os.homedir(), workspacePaths: [tmp] }, { HOME: os.homedir() });
     assert.equal(wsRes.injectSteps?.length, 1);
     assert.match(wsRes.injectSteps[0].systemMessage.systemMessage, /\[Workspace Snapshot\]/);
+    assert.equal(wsRes.injectSteps[0].systemMessage.metadata, undefined);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

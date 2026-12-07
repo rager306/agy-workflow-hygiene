@@ -2,6 +2,19 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.8.0] - 2026-12-07
+
+### Fixed
+- **Go protobuf panic on `agy >= 1.5.25`:** Removed `metadata: { user_markdown }` from `injectSteps[].systemMessage` in `session-start-snapshot.mjs`, `herdr-compact-hook.mjs`, and `post-invocation-guard.mjs` (previously caused `type mismatch: cannot convert string to message` panics that silently dropped `SessionStart` snapshots and `PreInvocation` ledgers).
+- **Herdr `Stop` auto-compact Swarm banner false-positive:** Updated `isPromptReadyAndEmpty()` in `herdr-compact-hook.mjs` to skip Antigravity's `● Swarm(...)` status banner frame when inspecting the prompt box while still aborting on genuine unsent user drafts.
+- **`PostToolUse` compressor activation below 10 KiB cliff:** Lowered `DEFAULT_MAX_CHARS` from `12,000` to `6,000` (below Antigravity's `10,240`-byte offload cliff), widened `PostToolUse` matcher to `run_command|call_mcp_tool`, and added trusted `.gemini/**/output.txt` offload summarization so omitted middle diagnostic lines surface directly without extra `spill_rereads` turns.
+- **`/agy-doctor` accuracy & quota display:** Deduplicated `mcp-stale-cache-dir` across CLI/App surfaces, recognized plugin-bundled and workspace/app MCP configs (`google-cloud-developer_developer-knowledge` no longer flagged as orphaned), raised `--with-usage` timeout to `12s`, and added Windows NTFS junction (`#2289`) and untrusted workspace hook fallback checks.
+
+### Security & Hardening
+- Removed workspace-relative `.agents/plugins/workflow-hygiene` and `.` fallbacks from `hooks.json` inline ESM loaders to prevent untrusted repositories from hijacking hook execution when `PLUGIN_ROOT` is unset.
+- Added `readBoundedStdin()` (`2 MiB` cap) and `unref()`'d Windows/POSIX `installHookWatchdog()` in `host-compat.mjs` across all lifecycle hooks.
+- Tightened `rules/AGENTS.md` (`R2`, `R4`, `R8`): ban `xhigh` on routine subagents and `/swarm` workers, pin `/swarm` monitor to `flash`, kill finished workers/monitor on `[done]`, eliminate empty pre-wakeup yields, and prefer locally allowlisted parallel `read_file` over micro-MCP calls.
+
 ## [2.7.0] - 2026-12-03
 
 ### Added

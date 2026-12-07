@@ -21,10 +21,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EDIT_TOOLS,
+  installHookWatchdog,
   isSubagentPayload,
   isSubagentTranscript,
   isWslUncPath,
   parseTranscriptToolArgs,
+  readBoundedStdinAsync,
   readJsonFileSafe,
   readPluginVersion,
   resolveDataDirs,
@@ -81,6 +83,7 @@ export const EMPTY_PROMPT_PREFIXES = [
 
 const RULE_LINE_RE = /^─{20,}$/;
 const COMPACT_CMD_RE = /^\/compact(?:\s|$)/;
+const STATUS_BANNER_RE = /^●\s+(?:Swarm\(|Running|Background|Thinking|Waiting)/i;
 
 function logLine(stateDir, filename, msg) {
   try {
@@ -611,13 +614,28 @@ export function isPromptReadyAndEmpty(screenText) {
     return [false, "prompt_box_not_found"];
   }
 
-  const start = ruleIndices[ruleIndices.length - 2] + 1;
-  const end = ruleIndices[ruleIndices.length - 1];
-  const bodyLines = lines
-    .slice(start, end)
-    .map((ln) => ln.trim())
-    .filter((ln) => ln.length > 0);
+  // Walk backwards through rule-delimited frames so an active Swarm/status banner
+  // (e.g. `● Swarm(Wave 17A: ...)`) rendered below or beside the prompt box is not
+  // mistaken for an unsent user draft.
+  let boxLines = null;
+  for (let k = ruleIndices.length - 1; k >= 1; k -= 1) {
+    const rawBox = lines
+      .slice(ruleIndices[k - 1] + 1, ruleIndices[k])
+      .map((ln) => ln.trim())
+      .filter((ln) => ln.length > 0);
+    if (rawBox.length > 0 && rawBox.every((ln) => STATUS_BANNER_RE.test(ln))) {
+      continue;
+    }
+    boxLines = rawBox.filter((ln) => !STATUS_BANNER_RE.test(ln));
+    break;
+  }
+  if (boxLines === null) {
+    // Fail closed when only status banner box(es) are visible: an off-screen user
+    // draft below the banner must never be clobbered.
+    return [false, "prompt_box_not_found"];
+  }
 
+  const bodyLines = boxLines;
   if (bodyLines.length === 0) return [true, "empty_box"];
   if (bodyLines.length > 1) return [false, `multiline_draft(${bodyLines.length} lines)`];
 
@@ -694,19 +712,11 @@ export function handlePreInvocation(payload, env = process.env) {
         readsPart +
         checkPart +
         invPart;
-      const badgeParts = [];
-      if (ledger) badgeParts.push(`\`${ledger}\``);
-      if (preCkpt.editedFiles.length > 0) badgeParts.push(`${preCkpt.editedFiles.length} edited`);
-      if (invariants.length > 0) badgeParts.push(`${invariants.length} invariants`);
-      const userMd =
-        badgeParts.length > 0
-          ? `> **Post-Compaction Ledger:** ${badgeParts.join(" · ")} _(workflow-hygiene@${PLUGIN_VERSION})_`
-          : `> **Post-Compaction Ledger:** raw reads evicted; re-read before quoting lines. _(workflow-hygiene@${PLUGIN_VERSION})_`;
-
+      // Omit `metadata` on systemMessage: agy >= 1.5.25 panics with Go protobuf
+      // `type mismatch: cannot convert string to message` when `metadata.user_markdown` is set.
       injectSteps.push({
         systemMessage: {
           systemMessage: sysMsg,
-          metadata: { user_markdown: userMd },
         },
       });
       state.last_recovered_checkpoint_step = lastCkpt;
@@ -729,13 +739,9 @@ export function handlePreInvocation(payload, env = process.env) {
           `Finish the current atomic step and end your turn cleanly so Herdr Stop auto-\`/compact\` runs before the ${limitK}K mid-turn compaction limit.`
         : `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ` +
           `Finish the current atomic step and suggest \`/compact\` or a handoff before hitting the ${limitK}K mid-turn compaction limit.`;
-      const userMd = isHerdr
-        ? `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — finishing current atomic step before auto-\`/compact\`. _(workflow-hygiene@${PLUGIN_VERSION})_`
-        : `> **Context Boundary:** \`${activeK}K / ${threshK}K\` — consider \`/compact\` or handoff at this milestone. _(workflow-hygiene@${PLUGIN_VERSION})_`;
       injectSteps.push({
         systemMessage: {
           systemMessage: sysMsg,
-          metadata: { user_markdown: userMd },
         },
       });
       state.last_soft_yield_checkpoint_step = lastCkpt;
@@ -747,13 +753,12 @@ export function handlePreInvocation(payload, env = process.env) {
       state.last_warned_checkpoint_step !== lastCkpt
     ) {
       const pct = Math.round((100 * activeTokens) / threshold);
-      const userMd =
-        `> **Context Guard:** \`${activeK}K / ${threshK}K\` (${pct}%) — ` +
-        `auto-\`/compact\` will run cleanly at the next idle turn boundary inside Herdr. _(workflow-hygiene@${PLUGIN_VERSION})_`;
+      const guardMsg =
+        `[Context Guard] Active context reached ${activeK}K / ${threshK}K (${pct}%) — ` +
+        `Herdr auto-\`/compact\` will run at the next clean idle turn boundary once >= ${threshK}K.`;
       injectSteps.push({
         systemMessage: {
-          systemMessage: "",
-          metadata: { user_markdown: userMd },
+          systemMessage: guardMsg,
         },
       });
       state.last_warned_checkpoint_step = lastCkpt;
@@ -1009,17 +1014,18 @@ function handleDispatch(argv, env = process.env) {
   return 0;
 }
 
-function readStdinPayload() {
-  const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+async function readStdinPayloadAsync() {
+  const raw = (await readBoundedStdinAsync()).trim();
   if (!raw) return {};
   const data = JSON.parse(raw);
   return data && typeof data === "object" ? data : {};
 }
 
-export function runCli(modeArg, restArgs = []) {
+export async function runCli(modeArg, restArgs = []) {
   const mode = modeArg || process.argv[2];
   const rest = modeArg ? restArgs : process.argv.slice(3);
   const { stateDir } = resolveDataDirs(process.env);
+  const stopWatchdog = mode === "dispatch" ? () => {} : installHookWatchdog(mode === "stop" ? 9_000 : 4_500);
   try {
     if (mode === "dispatch") {
       return handleDispatch(rest, process.env);
@@ -1028,7 +1034,7 @@ export function runCli(modeArg, restArgs = []) {
       process.stdout.write("{}\n");
       return 0;
     }
-    const payload = readStdinPayload();
+    const payload = await readStdinPayloadAsync();
     const out =
       mode === "pre-invocation" ? handlePreInvocation(payload, process.env) : handleStop(payload, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -1039,10 +1045,14 @@ export function runCli(modeArg, restArgs = []) {
       process.stdout.write("{}\n");
     }
     return 0;
+  } finally {
+    stopWatchdog();
   }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }
