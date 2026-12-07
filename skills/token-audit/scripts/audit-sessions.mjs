@@ -14,12 +14,14 @@ import { fileURLToPath } from "node:url";
 import {
   discoverBrainDirs,
   discoverBuiltinSkillDirs,
+  EDIT_TOOLS,
   isSubagentTranscript,
   readJsonFileSafe,
   readPluginVersion,
   resolveGeminiConfigDir,
   resolveGeminiHome,
   stripBom,
+  VERIFY_CMD_RE,
 } from "../../../scripts/host-compat.mjs";
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
@@ -27,6 +29,7 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const SPILL_OUTPUT_PATH_RE = /[/\\]\.system_generated[/\\]steps[/\\]\d+[/\\]output\.txt$/i;
+const TASK_LOG_PATH_RE = /[/\\]\.system_generated[/\\]tasks[/\\][^/\\]+\.log$/i;
 const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 const CACHE_DROP_MIN_PREV = 25_000;
 const CACHE_DROP_MIN_UNCACHED = 25_000;
@@ -102,6 +105,31 @@ export function isChainedShellCmd(cmd) {
   if (s.includes("\n")) return true;
   const unquoted = s.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
   return unquoted.includes("&&") || unquoted.includes("||") || unquoted.includes(";") || unquoted.includes("|");
+}
+
+const MUTATING_SHELL_RE =
+  /\b(?:(?:biome|prettier|eslint|ruff)\b[^\r\n;&|]*(?:--write|--fix)|cargo\s+fmt\b(?![^\r\n;&|]*--check)|git\s+(?:checkout|switch|reset|pull|merge|rebase|stash|apply|cherry-pick|restore|clean|rm|mv)\b|(?:sed|perl)\s+-i\b|(?:mv|cp|rm|touch|mkdir|tee|patch|chmod|chown)\s|(?:npm|pnpm|yarn|bun)\s+(?:install|ci|add|remove|update)\b|pip3?\s+install\b)/i;
+
+export function isPotentiallyMutatingShellCmd(cmd) {
+  const raw = String(cmd || "").trim();
+  if (!raw) return false;
+  const unquoted = raw.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
+  if (MUTATING_SHELL_RE.test(unquoted)) return true;
+  const withoutSafeRedir = unquoted.replace(/\d*>&\d+|\d*>>?\s*\/dev\/null\b/g, "");
+  return /(?:^|[^<])>>?/.test(withoutSafeRedir);
+}
+
+function normalizeReadPath(raw) {
+  const s = String(raw || "")
+    .trim()
+    .replace(/\\/g, "/");
+  return /^[a-z]:\//i.test(s) ? s.toLowerCase() : s;
+}
+
+function normalizeVerifyCmd(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/\s+/g, " ");
 }
 
 export function classifyCmd(cmd) {
@@ -458,13 +486,17 @@ export function auditTranscriptFiles(transcriptEntries) {
 
   let readTotal = 0;
   let readSmall = 0;
+  let redundantUnchangedReads = 0;
   let highCtxImageReads = 0;
   let spillRereads = 0;
   const readPerFile = new Map();
+  const redundantReadFiles = new Map();
   const skillReads = new Map();
 
   let cmdTotal = 0;
   let cmdNonzero = 0;
+  let redundantVerifyReruns = 0;
+  const redundantVerifyCmds = new Map();
   let justGateTotal = 0;
   let justGateFail = 0;
   let grepCmds = 0;
@@ -496,6 +528,8 @@ export function auditTranscriptFiles(transcriptEntries) {
     roleBucket.sessions += 1;
 
     const pending = [];
+    const loadedReads = new Map();
+    const passedVerifyCmds = new Set();
     let prevPlanner = null;
     let prevNonPlannerCause = "other";
     let sessionTurns = 0;
@@ -541,10 +575,13 @@ export function auditTranscriptFiles(transcriptEntries) {
         checkpoints += 1;
         prevPlanner = null;
         prevNonPlannerCause = "other";
+        loadedReads.clear();
+        passedVerifyCmds.clear();
         flushStreak();
         flushLoop();
       } else if (evType === "USER_INPUT") {
         prevNonPlannerCause = "user_input";
+        passedVerifyCmds.clear();
         flushStreak();
         flushLoop();
       } else if (evType === "SYSTEM_MESSAGE") {
@@ -671,6 +708,7 @@ export function auditTranscriptFiles(transcriptEntries) {
           const name = tc.name || "";
           const targs = parseArgsObj(tc.args);
           let kind = name;
+          let meta = null;
           if (name === "read_file" || name === "view_file") {
             const filePath = String(targs.Path || targs.AbsolutePath || "");
             const skillMatch = /[/\\]skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i.exec(filePath);
@@ -679,7 +717,9 @@ export function auditTranscriptFiles(transcriptEntries) {
             }
             readTotal += 1;
             inc(readPerFile, `${filePath} (${convId.slice(0, 8)})`);
-            if (SPILL_OUTPUT_PATH_RE.test(filePath)) {
+            const isSpillPath = SPILL_OUTPUT_PATH_RE.test(filePath);
+            const isTaskLogPath = TASK_LOG_PATH_RE.test(filePath);
+            if (isSpillPath) {
               spillRereads += 1;
             }
             const ext = path.extname(filePath).toLowerCase();
@@ -688,18 +728,54 @@ export function auditTranscriptFiles(transcriptEntries) {
             }
             const s = targs.StartLine;
             const e = targs.EndLine;
+            const byteOffset = Number(targs.ByteOffset || 0);
             if (Number.isInteger(s) && Number.isInteger(e) && e - s + 1 <= 150) {
               readSmall += 1;
             }
+            const normPath = normalizeReadPath(filePath);
+            if (normPath && !isSpillPath && !isTaskLogPath && !(byteOffset > 0)) {
+              const isWhole = !Number.isInteger(s) && !Number.isInteger(e);
+              const rangeStart = Number.isInteger(s) ? s : 1;
+              const rangeEnd = Number.isInteger(e) ? e : rangeStart + 799;
+              const prevEntry = loadedReads.get(normPath) || { wholeRead: false, ranges: [] };
+              const covered = isWhole
+                ? prevEntry.wholeRead
+                : prevEntry.ranges.some((r) => r.start <= rangeStart && r.end >= rangeEnd);
+              if (covered) {
+                redundantUnchangedReads += 1;
+                inc(redundantReadFiles, `${filePath} (${convId.slice(0, 8)})`);
+              } else {
+                const rangeEntry = { start: rangeStart, end: rangeEnd, isWhole };
+                if (isWhole) prevEntry.wholeRead = true;
+                prevEntry.ranges.push(rangeEntry);
+                loadedReads.set(normPath, prevEntry);
+                meta = { normPath, rangeEntry };
+              }
+            }
           } else if (name === "run_command") {
             cmdTotal += 1;
-            kind = classifyCmd(targs.CommandLine || "");
+            const cmdLine = String(targs.CommandLine || "");
+            kind = classifyCmd(cmdLine);
             if (kind === "just_gate") justGateTotal += 1;
             if (kind === "grep_rg") grepCmds += 1;
+            if (isPotentiallyMutatingShellCmd(cmdLine)) {
+              loadedReads.clear();
+              passedVerifyCmds.clear();
+            } else if (VERIFY_CMD_RE.test(cmdLine)) {
+              const normCmd = normalizeVerifyCmd(cmdLine);
+              if (passedVerifyCmds.has(normCmd)) {
+                redundantVerifyReruns += 1;
+                inc(redundantVerifyCmds, kind);
+              }
+              meta = { verifyNormCmd: normCmd };
+            }
           } else if (name === "manage_task" && targs.Action === "status") {
             manageStatusPolls += 1;
-          } else if (name === "edit_file") {
-            editTotal += 1;
+          } else if (EDIT_TOOLS.has(name)) {
+            if (name === "edit_file") editTotal += 1;
+            const editPath = normalizeReadPath(targs.Path || targs.TargetFile || targs.path || "");
+            if (editPath) loadedReads.delete(editPath);
+            passedVerifyCmds.clear();
           } else if (name === "define_subagent") {
             defineSubagentCalls += 1;
           } else if (name === "invoke_subagent") {
@@ -720,12 +796,12 @@ export function auditTranscriptFiles(transcriptEntries) {
               }
             }
           }
-          pending.push([name, kind]);
+          pending.push([name, kind, meta]);
         }
       } else if (evType === "GENERIC") {
         prevNonPlannerCause = "tool_step";
         if (pending.length === 0) continue;
-        const [tname, kind] = pending.shift();
+        const [tname, kind, meta] = pending.shift();
         const content = String(ev.content || "");
         const status = String(ev.status || "");
         const errStr = String(ev.error || "");
@@ -733,9 +809,12 @@ export function auditTranscriptFiles(transcriptEntries) {
 
         if (tname === "run_command") {
           const m = /Command exited with code (\d+)/.exec(content);
-          if (status === "ERROR" || errStr || (m && m[1] !== "0")) {
+          const failed = status === "ERROR" || Boolean(errStr) || Boolean(m && m[1] !== "0");
+          if (failed) {
             cmdNonzero += 1;
             if (kind === "just_gate") justGateFail += 1;
+          } else if (meta?.verifyNormCmd) {
+            passedVerifyCmds.add(meta.verifyNormCmd);
           }
           if (stepIdx != null) {
             const outTxt = path.join(stepsDir, String(stepIdx), "output.txt");
@@ -750,6 +829,15 @@ export function auditTranscriptFiles(transcriptEntries) {
             }
           }
         } else {
+          if ((tname === "read_file" || tname === "view_file") && meta?.normPath && (status === "ERROR" || errStr)) {
+            const entry = loadedReads.get(meta.normPath);
+            if (entry) {
+              const idx = entry.ranges.indexOf(meta.rangeEntry);
+              if (idx >= 0) entry.ranges.splice(idx, 1);
+              entry.wholeRead = entry.ranges.some((r) => r.isWhole);
+              if (!entry.wholeRead && entry.ranges.length === 0) loadedReads.delete(meta.normPath);
+            }
+          }
           if (tname === "edit_file") {
             if (
               status === "ERROR" ||
@@ -838,12 +926,16 @@ export function auditTranscriptFiles(transcriptEntries) {
     checkpoints,
     readTotal,
     readSmall,
+    redundantUnchangedReads,
     highCtxImageReads,
     spillRereads,
     readPerFile,
+    redundantReadFiles,
     skillReads,
     cmdTotal,
     cmdNonzero,
+    redundantVerifyReruns,
+    redundantVerifyCmds,
     justGateTotal,
     justGateFail,
     grepCmds,
@@ -979,7 +1071,7 @@ export function formatReport(r, opts = {}) {
   }
 
   lines.push(
-    `- read_file: total=${r.readTotal}, small(<=150L)=${r.readSmall}, high_ctx(>150K)_images=${r.highCtxImageReads}`,
+    `- read_file: total=${r.readTotal}, small(<=150L)=${r.readSmall}, redundant_unchanged=${r.redundantUnchangedReads || 0}, high_ctx(>150K)_images=${r.highCtxImageReads}`,
   );
   if (r.readPerFile.size > 0) {
     lines.push(
@@ -988,11 +1080,24 @@ export function formatReport(r, opts = {}) {
         .join(", ")}`,
     );
   }
+  if (r.redundantReadFiles?.size > 0) {
+    lines.push(
+      `  - Top redundant unchanged reads: ${topEntries(r.redundantReadFiles, 5)
+        .map(([k, v]) => `${k}:${v}x`)
+        .join(", ")}`,
+    );
+  }
 
   const gateFailPct = r.justGateTotal ? ((100 * r.justGateFail) / r.justGateTotal).toFixed(1) : "0.0";
-  lines.push(
-    `- run_command: total=${r.cmdTotal}, nonzero=${r.cmdNonzero} | just gate: ${r.justGateFail}/${r.justGateTotal} failed (${gateFailPct}%)`,
-  );
+  let cmdLine =
+    `- run_command: total=${r.cmdTotal}, nonzero=${r.cmdNonzero}, redundant_verify=${r.redundantVerifyReruns || 0} | ` +
+    `just gate: ${r.justGateFail}/${r.justGateTotal} failed (${gateFailPct}%)`;
+  if (r.redundantVerifyCmds?.size > 0) {
+    cmdLine += ` [redundant: ${topEntries(r.redundantVerifyCmds, 5)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ")}]`;
+  }
+  lines.push(cmdLine);
   lines.push(
     `- Polling signals: manage_task(status)=${r.manageStatusPolls} (standalone=${r.manageStatusStandaloneTurns}), ` +
       `standalone schedule=${r.scheduleStandaloneTurns}, mcp index_status=${r.mcpIndexStatusPolls}`,

@@ -232,6 +232,39 @@ export function analyzeRecentTrajectory(events) {
     }
   }
 
+  let cycle2Count = 0;
+  let cycle2Sig = "";
+  let cycle2Label = "";
+  let cycle2StartStep = -1;
+  if (plannerSignatures.length >= 4) {
+    const b = plannerSignatures[plannerSignatures.length - 1];
+    const a = plannerSignatures[plannerSignatures.length - 2];
+    if (a.sig && b.sig && a.sig !== b.sig) {
+      let altLen = 0;
+      let startIdx = plannerSignatures.length - 1;
+      for (let i = plannerSignatures.length - 1; i >= 0; i -= 1) {
+        const expectedSig = (plannerSignatures.length - 1 - i) % 2 === 0 ? b.sig : a.sig;
+        if (plannerSignatures[i].sig === expectedSig) {
+          altLen += 1;
+          startIdx = i;
+        } else {
+          break;
+        }
+      }
+      cycle2Count = Math.floor(altLen / 2);
+      if (cycle2Count >= 2) {
+        cycle2StartStep = plannerSignatures[startIdx].stepIdx;
+        cycle2Sig = a.sig < b.sig ? `${a.sig}<->${b.sig}` : `${b.sig}<->${a.sig}`;
+        const first = plannerSignatures[startIdx];
+        const second = plannerSignatures[startIdx + 1];
+        cycle2Label = `${first.label} <-> ${second.label}`;
+      } else {
+        cycle2Count = 0;
+        cycle2StartStep = -1;
+      }
+    }
+  }
+
   return {
     lastBoundaryStep,
     lastPlannerStep,
@@ -240,6 +273,10 @@ export function analyzeRecentTrajectory(events) {
     repeatSig,
     repeatLabel,
     streakStartStep,
+    cycle2Count,
+    cycle2Sig,
+    cycle2Label,
+    cycle2StartStep,
     lastSourceEditStep,
     lastVerifyStep,
     unverifiedSourceEdit: lastSourceEditStep >= 0 && lastSourceEditStep > lastVerifyStep,
@@ -295,48 +332,93 @@ export function handlePostInvocation(payload, env = process.env) {
   let stateDirty = false;
 
   // 1. Loop Circuit Breaker (runs for root and subagents alike to stop runaway loops)
-  if (!isDisabledEnv(env.AGY_LOOP_GUARD) && traj.repeatCount > 0 && traj.repeatSig) {
+  if (!isDisabledEnv(env.AGY_LOOP_GUARD)) {
     const nudgeAt = parsePositiveInt(env.AGY_LOOP_NUDGE_THRESHOLD, DEFAULT_NUDGE_THRESHOLD, 2);
     const terminateAt = Math.max(
       nudgeAt + 1,
       parsePositiveInt(env.AGY_LOOP_TERMINATE_THRESHOLD, DEFAULT_TERMINATE_THRESHOLD, 3),
     );
-    const episodeKey = `${traj.streakStartStep}:${traj.repeatSig}`;
 
-    if (traj.repeatCount >= terminateAt && state.last_terminated_episode !== episodeKey) {
-      state.last_terminated_episode = episodeKey;
-      state.last_nudged_episode = episodeKey;
-      saveGuardState(stateDir, convId, state);
-      const sysMsg =
-        `[Loop Circuit Breaker] Stopped execution after ${traj.repeatCount} identical consecutive ` +
-        `\`${traj.repeatLabel}\` tool calls (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: sysMsg,
+    if (traj.repeatCount > 0 && traj.repeatSig) {
+      const episodeKey = `${traj.streakStartStep}:${traj.repeatSig}`;
+
+      if (traj.repeatCount >= terminateAt && state.last_terminated_episode !== episodeKey) {
+        state.last_terminated_episode = episodeKey;
+        state.last_nudged_episode = episodeKey;
+        saveGuardState(stateDir, convId, state);
+        const sysMsg =
+          `[Loop Circuit Breaker] Stopped execution after ${traj.repeatCount} identical consecutive ` +
+          `\`${traj.repeatLabel}\` tool calls (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: sysMsg,
+              },
             },
-          },
-        ],
-        terminationBehavior: "terminate",
-      };
+          ],
+          terminationBehavior: "terminate",
+        };
+      }
+
+      if (traj.repeatCount >= nudgeAt && state.last_nudged_episode !== episodeKey) {
+        state.last_nudged_episode = episodeKey;
+        saveGuardState(stateDir, convId, state);
+        const sysMsg =
+          `[Loop Circuit Breaker] Detected ${traj.repeatCount} identical consecutive \`${traj.repeatLabel}\` calls. ` +
+          `Stop repeating the same call; re-read the target file or error output and switch strategy (auto-terminates at ${terminateAt}).`;
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: sysMsg,
+              },
+            },
+          ],
+        };
+      }
     }
 
-    if (traj.repeatCount >= nudgeAt && state.last_nudged_episode !== episodeKey) {
-      state.last_nudged_episode = episodeKey;
-      saveGuardState(stateDir, convId, state);
-      const sysMsg =
-        `[Loop Circuit Breaker] Detected ${traj.repeatCount} identical consecutive \`${traj.repeatLabel}\` calls. ` +
-        `Stop repeating the same call; re-read the target file or error output and switch strategy (auto-terminates at ${terminateAt}).`;
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: sysMsg,
+    const cycleNudgeAt = Math.max(3, Math.ceil(nudgeAt / 2));
+    const cycleTerminateAt = Math.max(cycleNudgeAt + 1, Math.ceil(terminateAt / 2));
+    if (traj.cycle2Count >= cycleNudgeAt && traj.cycle2Sig) {
+      const cycleKey = `cycle2:${traj.cycle2StartStep}:${traj.cycle2Sig}`;
+
+      if (traj.cycle2Count >= cycleTerminateAt && state.last_terminated_episode !== cycleKey) {
+        state.last_terminated_episode = cycleKey;
+        state.last_nudged_episode = cycleKey;
+        saveGuardState(stateDir, convId, state);
+        const sysMsg =
+          `[Loop Circuit Breaker] Stopped execution after ${traj.cycle2Count} identical alternating ` +
+          `\`${traj.cycle2Label}\` cycles (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: sysMsg,
+              },
             },
-          },
-        ],
-      };
+          ],
+          terminationBehavior: "terminate",
+        };
+      }
+
+      if (state.last_nudged_episode !== cycleKey) {
+        state.last_nudged_episode = cycleKey;
+        saveGuardState(stateDir, convId, state);
+        const sysMsg =
+          `[Loop Circuit Breaker] Detected ${traj.cycle2Count} identical alternating \`${traj.cycle2Label}\` cycles. ` +
+          `Stop ping-ponging between the same two calls; diagnose all reported errors and switch strategy (auto-terminates at ${cycleTerminateAt} cycles).`;
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: sysMsg,
+              },
+            },
+          ],
+        };
+      }
     }
   }
 

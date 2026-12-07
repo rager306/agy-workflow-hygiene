@@ -59,6 +59,109 @@ test("PostInvocation loop circuit breaker stays silent on normal turns, nudges o
   }
 });
 
+test("PostInvocation loop circuit breaker detects identical alternating A<->B cycles (silent at 2, nudge at 3, terminate at 4)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-post-inv-cycle2-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+    const payload = { conversationId: "conv-cycle2-1", transcriptPath: tpath };
+
+    const makeCycleRows = (cycles) => {
+      const rows = [{ type: "USER_INPUT", step_index: 1, content: "fix failing test" }];
+      let step = 2;
+      for (let i = 0; i < cycles; i += 1) {
+        rows.push({
+          type: "PLANNER_RESPONSE",
+          step_index: step++,
+          tool_calls: [
+            { name: "edit_file", args: { Path: JSON.stringify("/repo/a.mjs"), Target: '"x"', Replacement: '"y"' } },
+          ],
+        });
+        rows.push({ type: "GENERIC", step_index: step++, status: "ERROR", error: "target not found" });
+        rows.push({
+          type: "PLANNER_RESPONSE",
+          step_index: step++,
+          tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("node --test tests/a.test.mjs") } }],
+        });
+        rows.push({ type: "GENERIC", step_index: step++, status: "ERROR", content: "Command exited with code 1." });
+      }
+      return rows;
+    };
+
+    // 2 cycles (4 turns) -> below nudge threshold (3), must stay silent
+    writeJsonl(tpath, makeCycleRows(2));
+    assert.equal(analyzeRecentTrajectory(makeCycleRows(2)).cycle2Count, 2);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 3 cycles (6 turns) -> single nudge with zero metadata
+    writeJsonl(tpath, makeCycleRows(3));
+    const nudge = handlePostInvocation(payload, env);
+    assert.equal(nudge.terminationBehavior, undefined);
+    assert.equal(nudge.injectSteps?.length, 1);
+    assert.equal(nudge.injectSteps[0].systemMessage.metadata, undefined);
+    assert.match(nudge.injectSteps[0].systemMessage.systemMessage, /Detected 3 identical alternating/);
+
+    // Repeat call on same 3-cycle episode -> deduped
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 3.5 cycles (7 turns: A,B,A,B,A,B,A) -> same canonical episode key, must NOT emit duplicate nudge
+    const rows35 = [
+      ...makeCycleRows(3),
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 20,
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify("/repo/a.mjs"), Target: '"x"', Replacement: '"y"' } },
+        ],
+      },
+      { type: "GENERIC", step_index: 21, status: "ERROR", error: "target not found" },
+    ];
+    writeJsonl(tpath, rows35);
+    assert.equal(analyzeRecentTrajectory(rows35).cycle2Count, 3);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 4 cycles (8 turns) -> clean terminate with zero metadata
+    writeJsonl(tpath, makeCycleRows(4));
+    const term = handlePostInvocation(payload, env);
+    assert.equal(term.terminationBehavior, "terminate");
+    assert.equal(term.injectSteps?.length, 1);
+    assert.equal(term.injectSteps[0].systemMessage.metadata, undefined);
+    assert.match(term.injectSteps[0].systemMessage.systemMessage, /Stopped execution after 4 identical alternating/);
+
+    // Legitimate edit-test cycles with distinct targets/replacements must NOT trigger cycle2Count
+    const variedRows = [{ type: "USER_INPUT", step_index: 1, content: "iterate" }];
+    let s = 2;
+    for (let i = 0; i < 4; i += 1) {
+      variedRows.push({
+        type: "PLANNER_RESPONSE",
+        step_index: s++,
+        tool_calls: [
+          {
+            name: "edit_file",
+            args: {
+              Path: JSON.stringify("/repo/a.mjs"),
+              Target: JSON.stringify(`v${i}`),
+              Replacement: JSON.stringify(`v${i + 1}`),
+            },
+          },
+        ],
+      });
+      variedRows.push({
+        type: "PLANNER_RESPONSE",
+        step_index: s++,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("node --test tests/a.test.mjs") } }],
+      });
+    }
+    assert.equal(analyzeRecentTrajectory(variedRows).cycle2Count, 0);
+
+    // Disabled via env -> always {}
+    assert.deepEqual(handlePostInvocation(payload, { ...env, AGY_LOOP_GUARD: "0" }), {});
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("PostInvocation opt-in verification gate nudges at most once per edit epoch and skips verified or subagent turns", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-verify-gate-"));
   try {

@@ -10,6 +10,7 @@ import {
   findTranscripts,
   formatReport,
   isChainedShellCmd,
+  isPotentiallyMutatingShellCmd,
   scanMcpConfig,
   scanSkillInventory,
 } from "../skills/token-audit/scripts/audit-sessions.mjs";
@@ -573,6 +574,214 @@ test("auditTranscriptFiles detects bounded-autonomy identical tool loops (3/6), 
       text,
       /Top cache-break culprits: loop1234:15\(75,000t,20s,tool_step prev=\[run_command:cargo_test\] cur=\[read_file:output\.txt\]\)/,
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("auditTranscriptFiles tracks redundant unchanged reads and redundant passing verify reruns without false positives", () => {
+  assert.equal(isPotentiallyMutatingShellCmd("node --test 2>&1"), false);
+  assert.equal(isPotentiallyMutatingShellCmd("cargo fmt --all -- --check"), false);
+  assert.equal(isPotentiallyMutatingShellCmd('rg "a > b" src/'), false);
+  assert.equal(isPotentiallyMutatingShellCmd("biome ci --error-on-warnings ."), false);
+  assert.equal(isPotentiallyMutatingShellCmd("biome check --write ."), true);
+  assert.equal(isPotentiallyMutatingShellCmd("cargo fmt --all"), true);
+  assert.equal(isPotentiallyMutatingShellCmd("git checkout -- foo.js"), true);
+  assert.equal(isPotentiallyMutatingShellCmd("echo hi > out.txt"), true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v281-"));
+  try {
+    const logDir = path.join(tmp, ".gemini", "antigravity-cli", "brain", "redun123", ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+
+    const lines = [
+      // 1. Read whole file + read 801-1200 continuation (NOT redundant) + ByteOffset continuation (NOT redundant)
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        input_tokens: 15000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs") } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs"), StartLine: 801, EndLine: 1200 } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs"), ByteOffset: 46080 } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 2, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 3, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 4, status: "DONE", content: "ok" }),
+      // 2. Redundant re-read of whole file + redundant covered sub-range L10-L50 -> +2 redundantUnchangedReads
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 5,
+        input_tokens: 1000,
+        cache_read_tokens: 50000,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs") } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs"), StartLine: 10, EndLine: 50 } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 6, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 7, status: "DONE", content: "ok" }),
+      // 3. Edit big.mjs, then re-read -> legitimate post-edit re-read (NOT redundant)
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 8,
+        input_tokens: 1000,
+        cache_read_tokens: 52000,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "edit_file", args: { Path: JSON.stringify("/repo/big.mjs"), Target: '"a"', Replacement: '"b"' } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 9, status: "DONE", content: "ok" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 10,
+        input_tokens: 1000,
+        cache_read_tokens: 54000,
+        output_tokens: 50,
+        tool_calls: [{ name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 11, status: "DONE", content: "ok" }),
+      // 4. Batched multi-range reads where #1 & #2 fail and #3 succeeds -> retrying #1/#2 NOT redundant, re-reading #3 IS redundant
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 12,
+        input_tokens: 1000,
+        cache_read_tokens: 55000,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 1, EndLine: 200 } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 201, EndLine: 400 } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 401, EndLine: 600 } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 13, status: "ERROR", error: "transient lock 1" }),
+      JSON.stringify({ type: "GENERIC", step_index: 14, status: "ERROR", error: "transient lock 2" }),
+      JSON.stringify({ type: "GENERIC", step_index: 15, status: "DONE", content: "ok" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 16,
+        input_tokens: 1000,
+        cache_read_tokens: 56000,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 1, EndLine: 200 } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 201, EndLine: 400 } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/flaky.mjs"), StartLine: 401, EndLine: 600 } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 17, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 18, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 19, status: "DONE", content: "ok" }),
+      // 4b. Live-appending background task log read twice -> NOT redundant
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 20,
+        input_tokens: 1000,
+        cache_read_tokens: 56500,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/brain/abc/.system_generated/tasks/task-42.log") } },
+          { name: "read_file", args: { Path: JSON.stringify("/brain/abc/.system_generated/tasks/task-42.log") } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 21, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 22, status: "DONE", content: "ok" }),
+      // 5. Passing verify command, then redundant rerun with no edits -> +1 redundantVerifyReruns
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 16,
+        input_tokens: 1000,
+        cache_read_tokens: 57000,
+        output_tokens: 50,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("node --test tests/*.test.mjs") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 17, status: "DONE", content: "Command exited with code 0." }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 18,
+        input_tokens: 1000,
+        cache_read_tokens: 58000,
+        output_tokens: 50,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("node  --test   tests/*.test.mjs") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 19, status: "DONE", content: "Command exited with code 0." }),
+      // 6. Mutating formatter clears both loadedReads and passedVerifyCmds -> re-read & verify rerun NOT redundant
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 20,
+        input_tokens: 1000,
+        cache_read_tokens: 59000,
+        output_tokens: 50,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("biome check --write .") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 21, status: "DONE", content: "Command exited with code 0." }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 22,
+        input_tokens: 1000,
+        cache_read_tokens: 60000,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("node --test tests/*.test.mjs") } },
+        ],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 23, status: "DONE", content: "ok" }),
+      JSON.stringify({ type: "GENERIC", step_index: 24, status: "DONE", content: "Command exited with code 0." }),
+      // 7. Failing verify command followed by rerun -> NOT redundant (only passing tests are cached)
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 25,
+        input_tokens: 1000,
+        cache_read_tokens: 61000,
+        output_tokens: 50,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("cargo test foo") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 26, status: "DONE", content: "Command exited with code 1." }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 27,
+        input_tokens: 1000,
+        cache_read_tokens: 62000,
+        output_tokens: 50,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("cargo test foo") } }],
+      }),
+      JSON.stringify({ type: "GENERIC", step_index: 28, status: "DONE", content: "Command exited with code 0." }),
+      // 8. Checkpoint resets loadedReads & passedVerifyCmds -> post-checkpoint reads/verifies NOT redundant
+      JSON.stringify({ type: "CHECKPOINT", step_index: 29 }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 30,
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+        tool_calls: [
+          { name: "read_file", args: { Path: JSON.stringify("/repo/big.mjs") } },
+          { name: "run_command", args: { CommandLine: JSON.stringify("cargo test foo") } },
+        ],
+      }),
+    ];
+
+    fs.writeFileSync(path.join(logDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "cli", sessions: 5 });
+    const report = auditTranscriptFiles(entries);
+
+    assert.equal(report.redundantUnchangedReads, 3);
+    assert.equal(report.redundantReadFiles.get("/repo/big.mjs (redun123)"), 2);
+    assert.equal(report.redundantReadFiles.get("/repo/flaky.mjs (redun123)"), 1);
+    assert.equal(report.redundantVerifyReruns, 1);
+    assert.equal(report.redundantVerifyCmds.get("test_runner"), 1);
+
+    const text = formatReport(report);
+    assert.match(text, /redundant_unchanged=3/);
+    assert.match(text, /Top redundant unchanged reads: \/repo\/big\.mjs \(redun123\):2x/);
+    assert.match(text, /redundant_verify=1/);
+    assert.match(text, /\[redundant: test_runner=1\]/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

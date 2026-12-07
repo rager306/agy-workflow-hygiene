@@ -43,9 +43,9 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - Zero-tool wait/status turns & standalone `schedule` / `manage_task(status)` / MCP `index_repository(status)` polls: target minimal (`manage_task(status) == 0` within timeout).
    - Context growth (`avg cache_read/turn`): avoid premature `/compact` below `~250K`; inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`, soft boundary signal at `360K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
    - Oversized command outputs (`>10 KiB`) & `spill_rereads`: check both spilled `output.txt` files and extra turns spent re-reading `.system_generated/steps/*/output.txt` (uncompacted `codex exec`, bare `gh run watch`, unbounded `rg`/`grep`, verbose test runners, raw indexer progress bars, unfiltered JSON harness reports, or noisy `cargo deny`).
-   - Premature full-gate failures: check `just gate` failure rate vs fast scoped inner checks.
+   - Premature full-gate failures & redundant verification reruns: check `just gate` failure rate vs fast scoped inner checks, and watch `redundant_verify` (already-passing test/lint commands re-run with zero intervening edits).
    - `edit_file` target mismatches: target `< 2%` (watch for stale post-format edits).
-   - Repeated `read_file` (tracked by full path) and small slices (`<=150L`): read whole files or 300–600 line spans instead of repeated narrow windows.
+   - Repeated `read_file` (tracked by full path), `redundant_unchanged` re-reads (same unchanged file/span re-read inside the same post-compaction window), and small slices (`<=150L`): read whole files (or top-of-file headers + 300–600 line spans on `>800`-line files) instead of repeated narrow windows.
    - `codebase-memory-mcp` adoption vs shell `grep`/`rg` (including in review/research subagents).
    - 4× custom-agent quota exposure & multimodal cache hygiene (R8): target `define_subagent == 0`, `custom invoke_subagent == 0` (only built-in `self`, `research`, `image-generator` stay at 1× quota), `high_ctx(>150K)_images == 0`, and high Prompt Cache Hit Rate (`>= 90%`).
 

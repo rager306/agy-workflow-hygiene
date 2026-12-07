@@ -2,6 +2,13 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.8.1] - 2026-12-07
+
+### Added
+- **Turn-efficiency rules (`rules/AGENTS.md` `R3–R5`):** Added large-file header prefetch (`>800`-line files you may edit), fix-all-reported-errors before re-running checks, no redundant re-reads of unchanged files or re-runs of already-passing tests/diffs without intervening edits, and compact single-command validation + status/diff bundling with batch-size awareness.
+- **`token-audit` redundant work metrics (`audit-sessions.mjs`):** Added `redundant_unchanged` (re-reading an unmodified file/covered range inside the same post-compaction window, excluding edits, mutating shell commands, failed reads, and `>800`-line continuations) and `redundant_verify` (re-running an already-passing verification command with zero intervening edits).
+- **Alternating 2-step loop breaker (`post-invocation-guard.mjs`):** Extended the `PostInvocation` loop circuit breaker to detect identical alternating `A <-> B` cycles (nudge once at `>=3` cycles, clean terminate at `>=4` cycles, deduped per episode with zero `metadata` on `injectSteps`).
+
 ## [2.8.0] - 2026-12-07
 
 ### Fixed
