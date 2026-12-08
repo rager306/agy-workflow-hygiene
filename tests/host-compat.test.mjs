@@ -80,6 +80,18 @@ test("isSubagentPayload and isSubagentTranscript handle BOM and >64 KiB first li
     );
     assert.equal(isSubagentTranscript(bigSub), true);
 
+    const sdkSub = path.join(tmp, "sdk-sub.jsonl");
+    fs.writeFileSync(
+      sdkSub,
+      `${JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.",
+      })}\n`,
+      "utf8",
+    );
+    assert.equal(isSubagentTranscript(sdkSub), true);
+
     const rootFile = path.join(tmp, "root.jsonl");
     fs.writeFileSync(rootFile, `\uFEFF${JSON.stringify({ type: "USER_INPUT", content: "hello" })}\n`, "utf8");
     assert.equal(isSubagentTranscript(rootFile), false);

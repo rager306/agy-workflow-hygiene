@@ -202,7 +202,17 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
       JSON.stringify({ name: "bundled-mcp-plugin", version: "1.0.0", mcpServers: { docs: { command: "node" } } }),
     );
     fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs"), { recursive: true });
-    fs.writeFileSync(path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs", "search.json"), "{}");
+    fs.writeFileSync(
+      path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs", "search.json"),
+      JSON.stringify({ parameters: { anyOf: [{ type: "string" }, { type: "number" }] } }),
+    );
+    fs.writeFileSync(
+      path.join(geminiHome, "antigravity-cli", "mcp", "bundled-mcp-plugin_docs", "desc-only.json"),
+      JSON.stringify({ description: 'Mentions "anyOf": in plain prose only', parameters: { type: "object" } }),
+    );
+    // 0-byte Hub summary DB triggers crash-loop recovery warning
+    fs.mkdirSync(path.join(geminiHome, "antigravity"), { recursive: true });
+    fs.writeFileSync(path.join(geminiHome, "antigravity", "agyhub_summaries_proto.pb"), "");
 
     const report = runDoctor({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp, workspace: ws });
     const codes = new Set(report.findings.map((f) => f.code));
@@ -214,6 +224,9 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     assert.equal(codes.has("hook-plugin-root-var"), true);
     assert.equal(codes.has("hook-nonportable-shell"), true);
     assert.equal(codes.has("mcp-stale-cache-dir"), true);
+    assert.equal(codes.has("mcp-schema-anyof-oneof"), true);
+    assert.equal(report.summary.mcpAnyOfSchemas, 1);
+    assert.equal(codes.has("hub-db-corrupt-or-empty"), true);
     assert.equal(
       report.summary.staleMcpCacheDirs,
       1,

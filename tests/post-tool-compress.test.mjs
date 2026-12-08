@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { compressToolResult, DEFAULT_MAX_CHARS, handlePostToolUse } from "../scripts/post-tool-compress.mjs";
+import {
+  classifyOutputKind,
+  compressToolResult,
+  DEFAULT_MAX_CHARS,
+  handlePostToolUse,
+} from "../scripts/post-tool-compress.mjs";
 
 test("handlePostToolUse passes through short outputs, missing result, non-run_command, and disabled env", () => {
   assert.deepEqual(handlePostToolUse({ toolCall: { name: "run_command" } }), {});
@@ -63,9 +68,108 @@ test("compressToolResult handles giant single-line payloads without throwing", (
   const out = compressToolResult(giant, { maxChars: 4000 });
   assert.equal(typeof out, "string");
   assert.ok(out.length < 4000);
+  assert.match(out, /\[JSON skeleton\]/);
   assert.match(out, /chars omitted/);
-  assert.match(out, /"start":true/);
-  assert.match(out, /"end":true/);
+  assert.match(out, /"start":\s*true/);
+  assert.match(out, /"end":\s*true/);
+});
+
+test("classifyOutputKind and kind-aware compression handle JSON, diff, markdown, and unclosed code fences", () => {
+  assert.equal(classifyOutputKind('{"ok":true}'), "json");
+  assert.equal(classifyOutputKind("diff --git a/x.js b/x.js\n--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-a\n+b"), "diff");
+  assert.equal(classifyOutputKind("# H1\n\n## H2\n\n### H3\ntext"), "markdown");
+  assert.equal(classifyOutputKind("plain log line\nanother line"), "log");
+
+  // 1. Nested JSON payload preserves priority keys & array counts
+  const bigJson = JSON.stringify({
+    items: Array.from({ length: 120 }, (_, i) => ({ id: i, payload: "v".repeat(120) })),
+    status: "failed",
+    error: "schema mismatch on item 42",
+    total: 120,
+  });
+  const jsonOut = compressToolResult(bigJson, { maxChars: 3000 });
+  assert.equal(typeof jsonOut, "string");
+  assert.match(jsonOut, /\[JSON skeleton\]/);
+  assert.match(jsonOut, /"error":\s*"schema mismatch on item 42"/);
+  assert.match(jsonOut, /"status":\s*"failed"/);
+  assert.match(jsonOut, /\+117 more items/);
+
+  // 2. Unified diff digest preserves per-file headers and +/- counts across middle files
+  const diffParts = [];
+  for (let i = 1; i <= 12; i += 1) {
+    diffParts.push(
+      `diff --git a/src/file${i}.mjs b/src/file${i}.mjs`,
+      `--- a/src/file${i}.mjs`,
+      `+++ b/src/file${i}.mjs`,
+      `@@ -1,3 +1,5 @@`,
+      `-const old${i} = "${"o".repeat(120)}";`,
+      `+const next${i} = "${"n".repeat(120)}";`,
+      `+const extra${i} = "${"e".repeat(120)}";`,
+      ...Array.from({ length: 20 }, (_, j) => ` context_${i}_${j} ${"c".repeat(60)}`),
+    );
+  }
+  const diffOut = compressToolResult(diffParts.join("\n"), { maxChars: 4000 });
+  assert.equal(typeof diffOut, "string");
+  assert.match(diffOut, /\[Diff digest: 12 file\(s\)\]/);
+  assert.match(diffOut, /diff --git a\/src\/file6\.mjs b\/src\/file6\.mjs \(\+2\/-1\)/);
+
+  // 3. Markdown outline closes dangling code fences in Head
+  const mdLines = [
+    "# Top Heading",
+    "```js",
+    ...Array.from({ length: 80 }, (_, i) => `const line${i} = "${"m".repeat(90)}";`),
+    "```",
+    "## Middle Section",
+    "### Details",
+    "#### Appendix",
+    ...Array.from({ length: 60 }, (_, i) => `- item ${i}: ${"d".repeat(80)}`),
+  ];
+  const mdOut = compressToolResult(mdLines.join("\n"), { maxChars: 3000 });
+  assert.equal(typeof mdOut, "string");
+  assert.match(mdOut, /\[Markdown outline \(4 headings\)\]/);
+  const headSection = mdOut.split("[Tail]")[0];
+  const fenceCount = (headSection.match(/^```/gm) || []).length;
+  assert.equal(fenceCount % 2, 0, "Markdown Head section must close dangling code fences");
+
+  // 4. TAP test output with >=3 `# ` lines & `not ok 1` MUST stay "log" and preserve middle diagnostics
+  const tapLines = [
+    "TAP version 13",
+    "# Subtest: suite A",
+    "# tests 200",
+    ...Array.from({ length: 120 }, (_, i) => `ok ${i + 1} - passing case ${"p".repeat(50)}`),
+    "not ok 121 - critical failure in middle",
+    ...Array.from({ length: 120 }, (_, i) => `ok ${i + 122} - passing case ${"q".repeat(50)}`),
+    "# pass 239",
+    "# fail 1",
+  ];
+  const tapRaw = tapLines.join("\n");
+  assert.equal(classifyOutputKind(tapRaw), "log");
+  const tapOut = compressToolResult(tapRaw, { maxChars: 3000 });
+  assert.match(tapOut, /not ok 121 - critical failure in middle/);
+
+  // 5. Tail starting mid-code-block with only a closing fence must stay balanced (no dangling open fence)
+  const fencedLog = [
+    ...Array.from({ length: 60 }, (_, i) => `setup line ${i}: ${"s".repeat(55)}`),
+    "```sh",
+    ...Array.from({ length: 80 }, (_, i) => `echo step ${i} ${"x".repeat(60)}`),
+    "```",
+    "done",
+  ].join("\n");
+  const fencedOut = compressToolResult(fencedLog, { maxChars: 3000 });
+  const tailPart = fencedOut.split("[Tail")[1] || "";
+  assert.equal(
+    (tailPart.match(/^```/gm) || []).length % 2,
+    0,
+    "Tail starting mid-fence must balance its closing fence",
+  );
+
+  // 6. Markdown with 40 long headings stays within tight maxChars=2000 budget
+  const manyHeadings = Array.from(
+    { length: 40 },
+    (_, i) => `## Heading ${i} ${"h".repeat(95)}\nbody ${"b".repeat(80)}`,
+  ).join("\n");
+  const tightMd = compressToolResult(manyHeadings, { maxChars: 2000 });
+  assert.ok(tightMd && tightMd.length <= 2000, `Expected <=2000 chars, got ${tightMd?.length}`);
 });
 
 test("compressToolResult preserves PascalCase errors omitted from 20-line long outputs", () => {

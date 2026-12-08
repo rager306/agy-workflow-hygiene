@@ -36,6 +36,16 @@ export const MCP_SCHEMA_BYTES_WARN = 50_000;
 const FLAT_LIFECYCLE_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
 const GROUPED_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 
+function hasSchemaUnionKey(val, depth = 0) {
+  if (!val || typeof val !== "object" || depth > 12) return false;
+  if (Array.isArray(val)) return val.some((item) => hasSchemaUnionKey(item, depth + 1));
+  for (const [k, v] of Object.entries(val)) {
+    if (k === "anyOf" || k === "oneOf") return true;
+    if (hasSchemaUnionKey(v, depth + 1)) return true;
+  }
+  return false;
+}
+
 function listMdFiles(dir) {
   if (!dir || !fs.existsSync(dir)) return [];
   const out = [];
@@ -387,6 +397,7 @@ export function runDoctor(opts = {}) {
   }
 
   const uniqueSchemas = new Map();
+  const anyOfSchemaTools = [];
   const staleCacheDirs = [];
   const seenStaleNames = new Set();
   const mcpRoots = new Set();
@@ -415,8 +426,15 @@ export function runDoctor(opts = {}) {
           const key = `${srv.name}/${f}`;
           if (uniqueSchemas.has(key)) continue;
           let size = 0;
+          const fullSchemaPath = path.join(srvPath, f);
           try {
-            size = fs.statSync(path.join(srvPath, f)).size;
+            size = fs.statSync(fullSchemaPath).size;
+            if (size > 0 && size <= 512 * 1024) {
+              const parsedSchema = readJsonFileSafe(fullSchemaPath);
+              if (parsedSchema && hasSchemaUnionKey(parsedSchema)) {
+                anyOfSchemaTools.push(key.replace(/\.json$/i, ""));
+              }
+            }
           } catch {}
           uniqueSchemas.set(key, size);
         }
@@ -451,6 +469,46 @@ export function runDoctor(opts = {}) {
       code: "mcp-turn1-footprint",
       target: path.join(configDir, "mcp_config.json"),
       message: `${enabledServers.length} enabled MCP server(s) (${cachedToolSchemas} cached tool schemas) inflate Turn-1 baseline; disable unused servers with \`agy mcp disable <name>\`.`,
+    });
+  }
+  if (anyOfSchemaTools.length > 0) {
+    const sample = anyOfSchemaTools.slice(0, 5).join(", ");
+    const more = anyOfSchemaTools.length > 5 ? ` (+${anyOfSchemaTools.length - 5} more)` : "";
+    findings.push({
+      severity: "INFO",
+      code: "mcp-schema-anyof-oneof",
+      target: path.join(configDir, "mcp_config.json"),
+      message: `${anyOfSchemaTools.length} enabled MCP tool schema(s) use anyOf/oneOf (${sample}${more}), which can cause schema-coercion issues on Gemini/Antigravity.`,
+    });
+  }
+
+  // 6. Antigravity App/Hub summary DB health check (crash-loop recovery guard)
+  const hubDirs = new Set([path.join(geminiHome, "antigravity")]);
+  if (env.ANTIGRAVITY_APP_DATA_DIR) hubDirs.add(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR));
+  const badHubFiles = [];
+  let firstBadHubTarget = "";
+  for (const hubDir of hubDirs) {
+    for (const fname of ["agyhub_summaries_proto.pb", "conversation_summaries.db"]) {
+      const fpath = path.join(hubDir, fname);
+      if (!fs.existsSync(fpath)) continue;
+      try {
+        const st = fs.statSync(fpath);
+        if (st.isFile() && st.size === 0) {
+          badHubFiles.push(fname);
+          if (!firstBadHubTarget) firstBadHubTarget = fpath;
+        }
+      } catch {
+        badHubFiles.push(fname);
+        if (!firstBadHubTarget) firstBadHubTarget = fpath;
+      }
+    }
+  }
+  if (badHubFiles.length > 0) {
+    findings.push({
+      severity: "WARN",
+      code: "hub-db-corrupt-or-empty",
+      target: firstBadHubTarget,
+      message: `Antigravity Hub summary store file(s) are empty/unreadable (${[...new Set(badHubFiles)].join(", ")}); deleting them lets Hub rebuild cleanly if experiencing exit-code-2 crash loops.`,
     });
   }
 
@@ -503,6 +561,7 @@ export function runDoctor(opts = {}) {
       enabledMcpServers: enabledServers.length,
       cachedMcpToolSchemas: cachedToolSchemas,
       cachedMcpSchemaBytes: cachedSchemaBytes,
+      mcpAnyOfSchemas: anyOfSchemaTools.length,
       staleMcpCacheDirs: staleCacheDirs.length,
       usage: usageSummary,
       counts,

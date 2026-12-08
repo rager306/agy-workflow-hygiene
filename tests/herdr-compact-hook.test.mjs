@@ -75,7 +75,7 @@ test("isPromptReadyAndEmpty detects overlays, drafts, and empty prompts", () => 
   ].join("\n");
   assert.equal(isPromptReadyAndEmpty(overlayScreen)[0], false);
 
-  // Active Swarm status banner below an empty prompt box must NOT block auto-compact
+  // Active Swarm/Agent status banner below an empty prompt box must NOT block auto-compact
   const swarmEmptyScreen = [
     "──────────────────────────────",
     "> Type a message",
@@ -84,6 +84,24 @@ test("isPromptReadyAndEmpty detects overlays, drafts, and empty prompts", () => 
     "──────────────────────────────",
   ].join("\n");
   assert.equal(isPromptReadyAndEmpty(swarmEmptyScreen)[0], true);
+
+  const agentEmptyScreen = [
+    "──────────────────────────────",
+    "> Type a message",
+    "──────────────────────────────",
+    "● Agent(self: Wave audit)",
+    "──────────────────────────────",
+  ].join("\n");
+  assert.equal(isPromptReadyAndEmpty(agentEmptyScreen)[0], true);
+
+  const agentDraftScreen = [
+    "──────────────────────────────",
+    "> hold on",
+    "──────────────────────────────",
+    "● Agent(self: Wave audit)",
+    "──────────────────────────────",
+  ].join("\n");
+  assert.equal(isPromptReadyAndEmpty(agentDraftScreen)[0], false);
 
   // Active Swarm status banner below a real unsent user draft MUST still abort
   const swarmDraftScreen = [
@@ -150,6 +168,7 @@ test("PreInvocation injects Post-Compaction Ledger once per checkpoint (non-Herd
     const first = handlePreInvocation(payload, env);
     assert.equal(first.injectSteps?.length, 1);
     assert.match(first.injectSteps[0].systemMessage.systemMessage, /Post-Compaction State Ledger/);
+    assert.match(first.injectSteps[0].systemMessage.systemMessage, /non-authorizing context/i);
 
     // Same checkpoint must not re-inject
     const second = handlePreInvocation(payload, env);

@@ -2,6 +2,19 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.9.0] - 2026-12-08
+
+### Fixed
+- **`SYSTEM_SDK` subagent transcript detection (`agy >= 1.5.25`):** Updated `isSubagentTranscript()` in `scripts/host-compat.mjs` to recognize `source: "SYSTEM_SDK"` alongside `"SYSTEM"` on line 0 of subagent and `/swarm` transcripts (eliminates false Herdr `Stop` dispatches against subagents and fixes `Root vs Subagent` classification in `token-audit`).
+- **Herdr `Agent(` status banner & attribution integrity (`herdr-compact-hook.mjs`):** Added `Agent(` to `STATUS_BANNER_RE` so active subagent status lines are not mistaken for unsent user drafts, and added explicit non-authorizing context framing to `[Post-Compaction State Ledger]`.
+- **`R8` Gemini 4 cache-prefix contract (`rules/AGENTS.md`):** Removed mid-session `/effort` lowering advice (Gemini 4 serializes `thinking_level` first in the prefix cache key, so changing `/effort` mid-session busts 100% of cached context); added `R1` caution against leaving unattended long builds/daemons inside metered sessions.
+- **`run-command-guard.mjs` hardening:** Removed untrusted workspace `.agents/plugins/...` and `.` fallbacks from `buildGlobalHookCommand()`, migrated `pre-tool-use` stdin to `readBoundedStdinAsync()` + `installHookWatchdog()`, and added `# allow-raw` / `# allow-shell` inline bypass, `AGY_WORKFLOW_HYGIENE_COMMAND_GUARD=0` kill-switch, and `install --dry-run` + `.bak` backups.
+
+### Added
+- **Kind-aware `PostToolUse` distillation (`post-tool-compress.mjs`):** Added zero-dep structural compression for `json` (key/array skeleton preserving error/status fields), `diff` (per-file header + `+/-` counts + hunk heads), `markdown` (heading outline + head/tail), and fence-safe truncation across all kinds.
+- **New `token-audit` telemetry (`audit-sessions.mjs`):** Added `idle_wakeup(>=25m)` cache-drain detection, `mid_session_model_switches` tracking, honest `PostToolUse` compression savings ledger (`compressed=N, saved X KiB`), and `process.exitCode` cleanup for safe `--json` piping.
+- **New `/agy-doctor` checks (`doctor.mjs`):** Added `mcp-schema-anyof-oneof` (`INFO`, Gemini schema compatibility) and `hub-db-corrupt-or-empty` (`WARN`, detects 0-byte Hub summary DB files).
+
 ## [2.8.1] - 2026-12-07
 
 ### Added

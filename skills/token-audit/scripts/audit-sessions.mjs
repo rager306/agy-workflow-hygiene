@@ -33,6 +33,9 @@ const TASK_LOG_PATH_RE = /[/\\]\.system_generated[/\\]tasks[/\\][^/\\]+\.log$/i;
 const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 const CACHE_DROP_MIN_PREV = 25_000;
 const CACHE_DROP_MIN_UNCACHED = 25_000;
+const IDLE_WAKEUP_MIN_SEC = 1_500;
+const COMPRESSED_HEADER_RE =
+  /^\[Compressed by workflow-hygiene@[^:]+:\s*([\d,]+)\s+chars\s*\/\s*[\d,]+\s+lines\s*->\s*([\d,]+)\s+chars\b/m;
 const OVERSIZED_STEP_BYTES = 10_240;
 const LOOP_WARN_THRESHOLD = 3;
 const LOOP_CRITICAL_THRESHOLD = 6;
@@ -468,6 +471,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     under120s: { count: 0, uncachedIn: 0 },
     over120s: { count: 0, uncachedIn: 0 },
     unknown: { count: 0, uncachedIn: 0 },
+    idleWakeupDrains: { count: 0, uncachedIn: 0 },
     byCause: {
       system_wakeup: 0,
       user_input: 0,
@@ -476,6 +480,9 @@ export function auditTranscriptFiles(transcriptEntries) {
     },
     offenders: [],
   };
+  let modelSwitches = 0;
+  let compressorHits = 0;
+  let compressorSavedChars = 0;
 
   const loopSignals = {
     streaksGe3: 0,
@@ -531,6 +538,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     const loadedReads = new Map();
     const passedVerifyCmds = new Set();
     let prevPlanner = null;
+    let prevModel = "";
     let prevNonPlannerCause = "other";
     let sessionTurns = 0;
     let subModel = "";
@@ -574,6 +582,7 @@ export function auditTranscriptFiles(transcriptEntries) {
       if (evType === "CHECKPOINT") {
         checkpoints += 1;
         prevPlanner = null;
+        prevModel = "";
         prevNonPlannerCause = "other";
         loadedReads.clear();
         passedVerifyCmds.clear();
@@ -610,6 +619,13 @@ export function auditTranscriptFiles(transcriptEntries) {
         if (isSub && ev.model) {
           subModel = String(ev.model);
         }
+        if (ev.model) {
+          const curModel = String(ev.model);
+          if (prevModel && curModel !== prevModel) {
+            modelSwitches += 1;
+          }
+          prevModel = curModel;
+        }
 
         const toolCalls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
         const curToolLabels = toolCalls
@@ -637,6 +653,10 @@ export function auditTranscriptFiles(transcriptEntries) {
           } else {
             cacheDrops.over120s.count += 1;
             cacheDrops.over120s.uncachedIn += uIn;
+            if (prevNonPlannerCause === "system_wakeup" && gapSec >= IDLE_WAKEUP_MIN_SEC) {
+              cacheDrops.idleWakeupDrains.count += 1;
+              cacheDrops.idleWakeupDrains.uncachedIn += uIn;
+            }
           }
           cacheDrops.offenders.push({
             convId: convId.slice(0, 8),
@@ -803,6 +823,17 @@ export function auditTranscriptFiles(transcriptEntries) {
         if (pending.length === 0) continue;
         const [tname, kind, meta] = pending.shift();
         const content = String(ev.content || "");
+        if (tname === "run_command" || tname === "call_mcp_tool") {
+          const compMatch = COMPRESSED_HEADER_RE.exec(content);
+          if (compMatch) {
+            const before = Number.parseInt(compMatch[1].replace(/,/g, ""), 10);
+            const after = Number.parseInt(compMatch[2].replace(/,/g, ""), 10);
+            if (Number.isFinite(before) && Number.isFinite(after) && before > after) {
+              compressorHits += 1;
+              compressorSavedChars += before - after;
+            }
+          }
+        }
         const status = String(ev.status || "");
         const errStr = String(ev.error || "");
         const stepIdx = ev.step_index;
@@ -904,6 +935,9 @@ export function auditTranscriptFiles(transcriptEntries) {
     subagentRequestedModels,
     rootTurn1Tokens,
     cacheDrops,
+    modelSwitches,
+    compressorHits,
+    compressorSavedChars,
     loopSignals,
     totalTurns,
     toolTurns,
@@ -1010,7 +1044,9 @@ export function formatReport(r, opts = {}) {
   lines.push(
     `- Non-checkpoint cache drops: ${r.cacheDrops.count} (${fmt(r.cacheDrops.uncachedIn)} uncached_in | ` +
       `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count} | ` +
-      `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other})`,
+      `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other}` +
+      `${r.cacheDrops.idleWakeupDrains?.count ? ` | idle_wakeup(>=25m)=${r.cacheDrops.idleWakeupDrains.count}(${fmt(r.cacheDrops.idleWakeupDrains.uncachedIn)}t)` : ""}` +
+      `${r.modelSwitches ? ` | mid_session_model_switches=${r.modelSwitches}` : ""})`,
   );
   if (Array.isArray(r.cacheDrops.offenders) && r.cacheDrops.offenders.length > 0) {
     const topOffenders = r.cacheDrops.offenders.slice(0, 5).map((o) => {
@@ -1136,7 +1172,8 @@ export function formatReport(r, opts = {}) {
   lines.push(`- Code lookup: shell grep/rg=${r.grepCmds} vs codebase-memory-mcp=${r.cbmCalls}`);
   lines.push(
     `- Oversized step outputs (>10 KiB): ${r.oversizedStepFiles} files (${(r.oversizedStepBytes / 1024).toFixed(1)} KiB) | ` +
-      `spill_rereads=${r.spillRereads || 0} (extra turns reading output.txt)`,
+      `spill_rereads=${r.spillRereads || 0} (extra turns reading output.txt)` +
+      `${r.compressorHits ? ` | PostToolUse compressed=${r.compressorHits} (saved ${(r.compressorSavedChars / 1024).toFixed(1)} KiB / ~${fmt(r.compressorSavedChars / CHARS_PER_TOKEN)} tok)` : ""}`,
   );
   if (r.oversizedByKind.size > 0) {
     const ov = topEntries(r.oversizedByKind, 8)
@@ -1274,33 +1311,34 @@ if (isMain) {
     if (err?.code === "EPIPE") process.exit(0);
     throw err;
   });
-  let opts;
+  let opts = null;
   try {
     opts = parseCliArgs(process.argv.slice(2));
   } catch (err) {
     process.stderr.write(`${err.message}\n`);
-    process.exit(2);
+    process.exitCode = 2;
   }
-  if (opts.help) {
+  if (opts?.help) {
     process.stdout.write(
       "Usage: node audit-sessions.mjs [--sessions N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
     );
-    process.exit(0);
-  }
-  const transcripts = findTranscripts(opts);
-  if (transcripts.length === 0) {
-    process.stderr.write("No Antigravity transcripts found.\n");
-    process.exitCode = 1;
-  } else {
-    const report = auditTranscriptFiles(transcripts);
-    const skillInventory = opts.checkSkills ? scanSkillInventory({ env: process.env }) : null;
-    const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
-    if (opts.json) {
-      process.stdout.write(
-        `${JSON.stringify(toJsonSafe({ pluginVersion: PLUGIN_VERSION, report, skillInventory, mcpConfig }), null, 2)}\n`,
-      );
+    process.exitCode = 0;
+  } else if (opts) {
+    const transcripts = findTranscripts(opts);
+    if (transcripts.length === 0) {
+      process.stderr.write("No Antigravity transcripts found.\n");
+      process.exitCode = 1;
     } else {
-      process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
+      const report = auditTranscriptFiles(transcripts);
+      const skillInventory = opts.checkSkills ? scanSkillInventory({ env: process.env }) : null;
+      const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
+      if (opts.json) {
+        process.stdout.write(
+          `${JSON.stringify(toJsonSafe({ pluginVersion: PLUGIN_VERSION, report, skillInventory, mcpConfig }), null, 2)}\n`,
+        );
+      } else {
+        process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
+      }
     }
   }
 }

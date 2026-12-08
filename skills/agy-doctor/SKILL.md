@@ -22,7 +22,8 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
    - Flags `PreToolUse` fail-open handlers that emit `{}` without an explicit `"decision"` (Antigravity treats `{}` in `PreToolUse` as `deny`).
    - Flags grouped `{"hooks":[...]}` entries inside flat lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) or flat handlers inside `PreToolUse`/`PostToolUse` (schema mismatch drops the entire `hooks.json`).
    - Flags shell-expanded `$PLUGIN_ROOT` / `${PLUGIN_ROOT}` and `python3`/`.sh` commands that fail on Windows `cmd /c`.
-5. **MCP Turn-1 Footprint & Cache Hygiene**: Counts enabled MCP servers in `mcp_config.json`, cached tool schemas and total byte size (`>50 KiB` ACP eager eviction risk), and orphaned cache directories under `<appDataDir>/mcp/`.
+5. **MCP Turn-1 Footprint & Cache Hygiene**: Counts enabled MCP servers in `mcp_config.json`, cached tool schemas and total byte size (`>50 KiB` ACP eager eviction risk), `anyOf`/`oneOf` schema-coercion advisories (`mcp-schema-anyof-oneof`), and orphaned cache directories under `<appDataDir>/mcp/`.
+6. **App/Hub Summary Store Health**: Flags empty or unreadable `~/.gemini/antigravity/{agyhub_summaries_proto.pb,conversation_summaries.db}` files (`hub-db-corrupt-or-empty`) that can trigger Antigravity Hub crash loops.
 
 ## Run
 

@@ -14,12 +14,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readPluginVersion, resolveGeminiConfigDir, stripBom, writeFileAtomic } from "./host-compat.mjs";
+import {
+  installHookWatchdog,
+  readBoundedStdinAsync,
+  readPluginVersion,
+  resolveGeminiConfigDir,
+  stripBom,
+  writeFileAtomic,
+} from "./host-compat.mjs";
 
 export const HOOK_NAME = "workflow-hygiene-command-guard";
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 const COMPLEX_SHELL_RE = /[\r\n|;&<>`]|(?:\$\()/;
+const BYPASS_MARKER_RE = /(?:^|\s)#\s*allow-(?:raw|shell)\b/i;
 const RTK_ALLOWLIST_RE =
   /^(?:git\s+(?:status|diff|log)\b|cargo\s+(?:test|nextest|clippy|check)\b|pytest\b|(?:npm|pnpm)\s+test\b)/;
 
@@ -132,8 +140,13 @@ function insertFlagBeforeDashDash(cmd, flag) {
  */
 export function rewriteCommand(rawCmd, opts = {}) {
   const env = opts.env ?? process.env;
+  const disabledFlag = String(env.AGY_WORKFLOW_HYGIENE_COMMAND_GUARD ?? "")
+    .trim()
+    .toLowerCase();
+  if (["0", "off", "false", "disabled"].includes(disabledFlag)) return null;
   if (!isSimpleCommand(rawCmd)) return null;
   const cmd = rawCmd.trim();
+  if (BYPASS_MARKER_RE.test(cmd)) return null;
 
   // Optional double-opt-in external rtk delegation (never bundled)
   if (env.AGY_WORKFLOW_HYGIENE_RTK === "1" && !/^rtk(?:\s|$)/.test(cmd) && RTK_ALLOWLIST_RE.test(cmd)) {
@@ -252,7 +265,7 @@ export function buildGlobalHookCommand() {
   return (
     "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0;" +
     "try{h=o.homedir()}catch(x){}" +
-    "for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','workflow-hygiene'):'',h?p.join(h,'.gemini','config','plugins','workflow-hygiene'):'',p.join('.agents','plugins','workflow-hygiene'),'.']){" +
+    "for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','workflow-hygiene'):'',h?p.join(h,'.gemini','config','plugins','workflow-hygiene'):'']){" +
     "if(d){var s=p.resolve(d,'scripts','run-command-guard.mjs');" +
     "if(f.existsSync(s)&&f.existsSync(p.resolve(d,'plugin.json'))){hit=1;import(u.pathToFileURL(s).href).then(function(m){m.runCli('pre-tool-use')}).catch(function(){process.stdout.write(JSON.stringify({decision:'allow'}))});break;}}}" +
     "if(hit===0)process.stdout.write(JSON.stringify({decision:'allow'}))\""
@@ -301,8 +314,30 @@ export function installGlobalHook(opts = {}) {
       ],
     },
   };
+  if (opts.dryRun) {
+    return {
+      ok: true,
+      status: "dry_run",
+      hooksPath,
+      hookName: HOOK_NAME,
+      pluginVersion: PLUGIN_VERSION,
+      wouldBackup: fs.existsSync(hooksPath),
+    };
+  }
+  let backupPath = "";
+  if (fs.existsSync(hooksPath)) {
+    backupPath = `${hooksPath}.bak`;
+    writeFileAtomic(backupPath, fs.readFileSync(hooksPath, "utf8"));
+  }
   writeFileAtomic(hooksPath, `${JSON.stringify(next, null, 2)}\n`);
-  return { ok: true, status: "installed", hooksPath, hookName: HOOK_NAME, pluginVersion: PLUGIN_VERSION };
+  return {
+    ok: true,
+    status: "installed",
+    hooksPath,
+    hookName: HOOK_NAME,
+    pluginVersion: PLUGIN_VERSION,
+    ...(backupPath ? { backupPath } : {}),
+  };
 }
 
 export function uninstallGlobalHook(opts = {}) {
@@ -325,6 +360,17 @@ export function uninstallGlobalHook(opts = {}) {
       ok: true,
       status: "not_installed",
       changed: false,
+      hooksPath,
+      hookName: HOOK_NAME,
+      pluginVersion: PLUGIN_VERSION,
+    };
+  }
+  if (opts.dryRun) {
+    return {
+      ok: true,
+      status: "dry_run",
+      changed: false,
+      wouldRemove: true,
       hooksPath,
       hookName: HOOK_NAME,
       pluginVersion: PLUGIN_VERSION,
@@ -364,27 +410,31 @@ export function getGlobalHookStatus(opts = {}) {
 
 export function parseManagerArgs(argv) {
   let hooksPath = null;
+  let dryRun = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--hooks-path") {
+    if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--hooks-path") {
       if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith("-")) {
-        return { hooksPath: null, error: "Missing value for --hooks-path" };
+        return { hooksPath: null, dryRun, error: "Missing value for --hooks-path" };
       }
       hooksPath = argv[++i];
     } else {
-      return { hooksPath: null, error: `Unknown argument: ${arg}` };
+      return { hooksPath: null, dryRun, error: `Unknown argument: ${arg}` };
     }
   }
-  return { hooksPath, error: "" };
+  return { hooksPath, dryRun, error: "" };
 }
 
-export function runCli(modeArg, restArgs = []) {
+export async function runCli(modeArg, restArgs = []) {
   const mode = modeArg || process.argv[2];
   const rest = modeArg ? restArgs : process.argv.slice(3);
 
   if (mode === "pre-tool-use") {
+    const stopWatchdog = installHookWatchdog(4_500, `${JSON.stringify({ decision: "allow" })}\n`);
     try {
-      const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+      const raw = (await readBoundedStdinAsync()).trim();
       const payload = raw ? JSON.parse(raw) : {};
       const out = handlePreToolUse(payload && typeof payload === "object" ? payload : {}, process.env);
       process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -392,27 +442,29 @@ export function runCli(modeArg, restArgs = []) {
     } catch {
       process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
       return 0;
+    } finally {
+      stopWatchdog();
     }
   }
 
   if (mode === "install" || mode === "uninstall" || mode === "status") {
-    const { hooksPath, error } = parseManagerArgs(rest);
+    const { hooksPath, dryRun, error } = parseManagerArgs(rest);
     if (error) {
       process.stderr.write(`${error}\n`);
       return 2;
     }
     const res =
       mode === "install"
-        ? installGlobalHook({ hooksPath, env: process.env })
+        ? installGlobalHook({ hooksPath, dryRun, env: process.env })
         : mode === "uninstall"
-          ? uninstallGlobalHook({ hooksPath, env: process.env })
+          ? uninstallGlobalHook({ hooksPath, dryRun, env: process.env })
           : getGlobalHookStatus({ hooksPath, env: process.env });
     process.stdout.write(`${JSON.stringify(res)}\n`);
     return res.ok ? 0 : 1;
   }
 
   process.stderr.write(
-    "Usage: node scripts/run-command-guard.mjs <install|uninstall|status|pre-tool-use> [--hooks-path PATH]\n",
+    "Usage: node scripts/run-command-guard.mjs <install|uninstall|status|pre-tool-use> [--hooks-path PATH] [--dry-run]\n",
   );
   return 2;
 }
@@ -423,5 +475,7 @@ if (isMain) {
     if (err?.code === "EPIPE") process.exit(0);
     throw err;
   });
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }

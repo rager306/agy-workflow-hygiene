@@ -786,3 +786,122 @@ test("auditTranscriptFiles tracks redundant unchanged reads and redundant passin
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("auditTranscriptFiles tracks idle_wakeup(>=25m), mid-session model switches, PostToolUse savings, and SYSTEM_SDK subagents", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v290-"));
+  try {
+    const rootLog = path.join(tmp, ".gemini", "antigravity-cli", "brain", "root2900", ".system_generated", "logs");
+    const subLog = path.join(tmp, ".gemini", "antigravity-cli", "brain", "sub29000", ".system_generated", "logs");
+    fs.mkdirSync(rootLog, { recursive: true });
+    fs.mkdirSync(subLog, { recursive: true });
+
+    const rootLines = [
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-12-08T10:00:00Z",
+        model: "gemini-4-neon-high",
+        input_tokens: 15000,
+        cache_read_tokens: 100000,
+        output_tokens: 100,
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: JSON.stringify("cargo test") } },
+          { name: "read_file", args: { Path: JSON.stringify("/repo/fixture.log") } },
+        ],
+      }),
+      JSON.stringify({
+        type: "GENERIC",
+        step_index: 2,
+        status: "DONE",
+        content:
+          "[Compressed by workflow-hygiene@2.9.0: 12,000 chars / 200 lines -> 2,000 chars (-83%). Full log: /tmp/x.log]\nok",
+      }),
+      // read_file containing the same header string must NOT inflate compressorHits
+      JSON.stringify({
+        type: "GENERIC",
+        step_index: 2,
+        status: "DONE",
+        content:
+          "[Compressed by workflow-hygiene@2.9.0: 20,000 chars / 400 lines -> 2,000 chars (-90%). Full log: /tmp/y.log]",
+      }),
+      // Mid-session model switch without checkpoint -> modelSwitches = 1
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        created_at: "2026-12-08T10:00:20Z",
+        model: "gemini-4-flash",
+        input_tokens: 2000,
+        cache_read_tokens: 110000,
+        output_tokens: 80,
+        tool_calls: [],
+      }),
+      // 30m idle system_wakeup cache drop -> idleWakeupDrains = 1
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        step_index: 4,
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=daemon\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 5,
+        created_at: "2026-12-08T10:30:20Z",
+        model: "gemini-4-flash",
+        input_tokens: 115000,
+        cache_read_tokens: 0,
+        output_tokens: 80,
+        tool_calls: [],
+      }),
+      // Checkpoint resets prevModel so switching model after checkpoint does NOT count
+      JSON.stringify({ type: "CHECKPOINT", step_index: 6 }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 7,
+        created_at: "2026-12-08T10:31:00Z",
+        model: "gemini-4-neon-high",
+        input_tokens: 25000,
+        cache_read_tokens: 0,
+        output_tokens: 80,
+        tool_calls: [],
+      }),
+    ];
+    fs.writeFileSync(path.join(rootLog, "transcript.jsonl"), `${rootLines.join("\n")}\n`, "utf8");
+
+    const subLines = [
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        step_index: 0,
+        content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-12-08T10:01:00Z",
+        model: "gemini-4-flash",
+        input_tokens: 10000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [],
+      }),
+    ];
+    fs.writeFileSync(path.join(subLog, "transcript.jsonl"), `${subLines.join("\n")}\n`, "utf8");
+
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "cli", sessions: 10 });
+    const report = auditTranscriptFiles(entries);
+
+    assert.equal(report.rootStats.sessions, 1);
+    assert.equal(report.subagentStats.sessions, 1);
+    assert.equal(report.cacheDrops.idleWakeupDrains.count, 1);
+    assert.equal(report.cacheDrops.idleWakeupDrains.uncachedIn, 115_000);
+    assert.equal(report.modelSwitches, 1);
+    assert.equal(report.compressorHits, 1);
+    assert.equal(report.compressorSavedChars, 10_000);
+
+    const text = formatReport(report);
+    assert.match(text, /idle_wakeup\(>=25m\)=1\(115,000t\)/);
+    assert.match(text, /mid_session_model_switches=1/);
+    assert.match(text, /PostToolUse compressed=1 \(saved 9\.8 KiB \/ ~2,632 tok\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

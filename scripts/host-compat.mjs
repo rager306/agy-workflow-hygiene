@@ -526,7 +526,7 @@ export function isSubagentTranscript(transcriptPath) {
       const firstLine = stripBom(lineBuf.toString("utf8")).trim();
       if (!firstLine) return false;
       const ev = JSON.parse(firstLine);
-      if (ev?.type === "SYSTEM_MESSAGE" && ev?.source === "SYSTEM") {
+      if (ev?.type === "SYSTEM_MESSAGE" && (ev?.source === "SYSTEM" || ev?.source === "SYSTEM_SDK")) {
         return String(ev.content ?? "").includes("not actually sent by the user");
       }
       return false;

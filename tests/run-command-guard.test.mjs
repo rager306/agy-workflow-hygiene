@@ -48,7 +48,19 @@ test("rewriteCommand applies conservative cross-platform allowlist rewrites and 
   assert.equal(rewriteCommand("docker compose pull -- web")?.command, "docker compose pull -q -- web");
   assert.match(parseManagerArgs(["--hooks-path"]).error, /Missing value/);
   assert.match(parseManagerArgs(["--bogus"]).error, /Unknown argument/);
-  assert.deepEqual(parseManagerArgs(["--hooks-path", "/tmp/h.json"]), { hooksPath: "/tmp/h.json", error: "" });
+  assert.deepEqual(parseManagerArgs(["--hooks-path", "/tmp/h.json"]), {
+    hooksPath: "/tmp/h.json",
+    dryRun: false,
+    error: "",
+  });
+  assert.deepEqual(parseManagerArgs(["--dry-run", "--hooks-path", "/tmp/h.json"]), {
+    hooksPath: "/tmp/h.json",
+    dryRun: true,
+    error: "",
+  });
+  assert.equal(rewriteCommand("rg foo src/ # allow-raw"), null);
+  assert.equal(rewriteCommand("gh run watch 123 # allow-shell"), null);
+  assert.equal(rewriteCommand("rg foo src/", { env: { AGY_WORKFLOW_HYGIENE_COMMAND_GUARD: "0" } }), null);
   assert.equal(rewriteCommand('rg "foo -c bar" src/')?.command, 'rg --max-count 80 "foo -c bar" src/');
   assert.equal(rewriteCommand('rg --glob="foo -c bar" src/')?.command, 'rg --max-count 80 --glob="foo -c bar" src/');
   assert.equal(rewriteCommand('rg -e"foo -c bar" src/')?.command, 'rg --max-count 80 -e"foo -c bar" src/');
@@ -154,18 +166,39 @@ test("installGlobalHook, getGlobalHookStatus, and uninstallGlobalHook preserve s
 
     assert.equal(getGlobalHookStatus({ hooksPath, env: {} }).installed, false);
 
+    // Dry-run reports plan without mutating hooks.json or creating .bak
+    const dry = installGlobalHook({ hooksPath, dryRun: true });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.status, "dry_run");
+    assert.equal(dry.wouldBackup, true);
+    assert.equal(getGlobalHookStatus({ hooksPath, env: {} }).installed, false);
+    assert.equal(fs.existsSync(`${hooksPath}.bak`), false);
+
     const ins1 = installGlobalHook({ hooksPath });
     assert.equal(ins1.ok, true);
+    assert.equal(ins1.backupPath, `${hooksPath}.bak`);
+    assert.equal(fs.existsSync(`${hooksPath}.bak`), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(`${hooksPath}.bak`, "utf8").replace(/^\uFEFF/, "")), sibling);
     assert.equal(getGlobalHookStatus({ hooksPath, env: {} }).installed, true);
 
-    // Sibling hook preserved and matcher is run_command
+    // Sibling hook preserved, matcher is run_command, and no untrusted workspace fallback
     const parsed = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
     assert.deepEqual(parsed.herdr, sibling.herdr);
     assert.equal(parsed[HOOK_NAME].PreToolUse[0].matcher, "run_command");
-    assert.equal(parsed[HOOK_NAME].PreToolUse[0].hooks[0].command.includes("$PLUGIN_ROOT"), false);
+    const hookCmd = parsed[HOOK_NAME].PreToolUse[0].hooks[0].command;
+    assert.equal(hookCmd.includes("$PLUGIN_ROOT"), false);
+    assert.equal(hookCmd.includes(".agents"), false);
+    assert.equal(hookCmd.includes(",'.'"), false);
 
     // Idempotent re-install
     assert.equal(installGlobalHook({ hooksPath }).ok, true);
+
+    // Dry-run uninstall reports wouldRemove without mutating hooks.json
+    const dryUn = uninstallGlobalHook({ hooksPath, dryRun: true });
+    assert.equal(dryUn.ok, true);
+    assert.equal(dryUn.status, "dry_run");
+    assert.equal(dryUn.wouldRemove, true);
+    assert.equal(getGlobalHookStatus({ hooksPath, env: {} }).installed, true);
 
     // Uninstall removes only HOOK_NAME
     const un = uninstallGlobalHook({ hooksPath });
