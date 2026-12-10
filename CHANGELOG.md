@@ -2,6 +2,17 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.10.0] - 2026-12-10
+
+### Added
+- **Eager `mcp_.*` `PostToolUse` compression (`hooks.json`, `scripts/post-tool-compress.mjs`):** Extended `PostToolUse` matcher and allowlist to `run_command|call_mcp_tool|mcp_.*` so oversized eager MCP tool results are compressed before entering context and counted in `token-audit`.
+- **Herdr cache-aware delayed compaction & 7-rule instructions (`scripts/herdr-compact-hook.mjs`, `skills/compact-seam/`):** Added opt-in `AGY_HERDR_COMPACT_DELAY_SEC` (cancels if a new user turn arrives; bypassed immediately at `AGY_HERDR_HARD_CEILING`, default `650K`), opt-in `AGY_HERDR_COMPACT_INSTRUCTIONS` (`on` or custom single-line text), and `request-compact.mjs --instructions` to mitigate `#2407` compaction boilerplate duplication.
+- **6 new `/agy-doctor` checks (`skills/agy-doctor/scripts/doctor.mjs`):** Added `~/.agents/skills` duplicate/bloat scan (`1.5.16`/`v2.36+`), `"disabled": true` MCP server warning (`#2446`/`#1088`), `1.5.26` lazy-ACP qualification for `mcp-eager-budget-risk`, `1.5.25`/`v2.39`/`#2427` nuance for `PreToolUse {}`, `24,000`-byte per-file rule cap, 64-char `mcp_<plugin>_<server>_<tool>` limit (`1.5.25`), dot-dir/`__pycache__` plugin validation warning (`1.5.28`), and `>= 50 MiB` Hub DB bloat warning (`#2430`).
+- **Compaction Quality Report & surface breakdown in `token-audit` (`skills/token-audit/scripts/audit-sessions.mjs`):** Raised `--days` session cap from `500` to `5,000`, added `--max-sessions 0` (unlimited) and explicit `truncated` reporting, added `--surface ide` fallback to Desktop 2.0 `antigravity/brain`, added Compaction Quality metrics (`avg before -> after`, `low_saving >50%`, `premature <=300s`, `dormant >=24h`), and added multi-surface breakdown (CLI vs App model switches, `edit_file` error rate, single-tool %).
+
+### Fixed
+- **Docs & Rules sync (`rules/AGENTS.md`, `README.md`):** Added YAML `description:` frontmatter to `rules/AGENTS.md` (`agy >= 1.5.23`), refined `R5`/`R8` guidance (`#1886`, `#2421`, `#2430`, `1.5.28` `usageIndicators`), and fixed `README.md` drift (`6000` chars + `run_command|call_mcp_tool|mcp_.*`).
+
 ## [2.9.0] - 2026-12-08
 
 ### Fixed

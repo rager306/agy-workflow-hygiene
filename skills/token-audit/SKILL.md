@@ -24,9 +24,9 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    ```
 
    Optional flags:
-   - `--sessions N`: number of most recent conversations to analyze (default `10`, or `500` when `--days` is set).
+   - `--sessions N` / `--max-sessions N`: number of most recent conversations to analyze (default `10`, or `5000` when `--days` is set; pass `0` for unlimited). Truncated scans print a `truncated` banner.
    - `--days N`: restrict scan to transcripts modified within the last `N` days (e.g. `--days 7`).
-   - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`).
+   - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`; `--surface ide` falls back to Desktop 2.0 `antigravity/brain` when `antigravity-ide/brain` is empty/absent).
    - `--brain-dir PATH`: override transcript root explicitly.
    - `--conversation ID`: audit a single conversation ID (also reports Q1–Q4 `avg cache_read/turn` quartiles and checkpoint count).
    - `--root-only`: exclude spawned subagent conversations from aggregate metrics.
@@ -41,7 +41,7 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    - Loop signals (bounded-autonomy): check `streaks(>=3)` / `critical(>=6)` consecutive identical tool+arg calls to catch stalled retry loops.
    - Genuine unbatched single-tool turns (excluding R5-compliant chained `run_command` scripts): target `< 15%` and watch passive `>=3` consecutive streak telemetry (`streaks(>=3)`, `max`).
    - Zero-tool wait/status turns & standalone `schedule` / `manage_task(status)` / MCP `index_repository(status)` polls: target minimal (`manage_task(status) == 0` within timeout).
-   - Context growth (`avg cache_read/turn`): avoid premature `/compact` below `~250K`; inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`, soft boundary signal at `360K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
+   - Context growth (`avg cache_read/turn`) & Compaction Quality Report: avoid premature `/compact` below `~250K`, watch `Compaction quality` (`avg before -> after`, `low_saving(>50%)`, `premature(<=300s)`, `dormant(>=24h)`) and `Surface breakdown` (CLI vs App model switches, `edit_file` error rates, and single-tool %). Inside Herdr `Stop` auto-compact triggers at `360K` (85% warning at `~306K`, soft boundary signal at `360K`) or on clean milestone seams via `compact-seam`; outside Herdr trigger `/compact` or handoff at `~300K–360K`.
    - Oversized command outputs (`>10 KiB`), `spill_rereads`, and `PostToolUse compressed` savings: check spilled `output.txt` files, extra turns spent re-reading `.system_generated/steps/*/output.txt`, and measured `PostToolUse` compressor savings (`saved X KiB / ~Y tok`, parsed from `[Compressed by workflow-hygiene@...]` headers).
    - Premature full-gate failures & redundant verification reruns: check `just gate` failure rate vs fast scoped inner checks, and watch `redundant_verify` (already-passing test/lint commands re-run with zero intervening edits).
    - `edit_file` target mismatches: target `< 2%` (watch for stale post-format edits).

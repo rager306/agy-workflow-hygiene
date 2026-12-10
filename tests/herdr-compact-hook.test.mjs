@@ -6,13 +6,18 @@ import path from "node:path";
 import test from "node:test";
 import {
   consumeExplicitRequest,
+  DEFAULT_COMPACT_INSTRUCTIONS,
   DISPATCH_COOLDOWN_SECONDS,
+  handleDispatch,
   handlePreInvocation,
   handleStop,
   isCompactInput,
   isPromptReadyAndEmpty,
   parseTokenSpec,
   readTranscriptMetrics,
+  resolveCompactDelaySec,
+  resolveCompactInstructions,
+  resolveHardCeiling,
   resolveThreshold,
   sanitizeConvId,
 } from "../scripts/herdr-compact-hook.mjs";
@@ -916,6 +921,115 @@ test("v2.4.1 regressions: turn-1 read failure does not emit stale ledger, Stop p
       hookLog.includes(`[workflow-hygiene@${manifestVer}]`),
       "hook.log entries must include [workflow-hygiene@<version>] tag",
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.10.0: Herdr compact instructions, cache-aware delay, hard ceiling bypass, and compact-seam --instructions", () => {
+  const tmp = makeTempDir("wh-v210-");
+  try {
+    assert.equal(resolveCompactInstructions({}), "");
+    assert.equal(resolveCompactInstructions({ AGY_HERDR_COMPACT_INSTRUCTIONS: "on" }), DEFAULT_COMPACT_INSTRUCTIONS);
+    assert.equal(resolveCompactInstructions({ AGY_HERDR_COMPACT_INSTRUCTIONS: "Focus on tests" }), "Focus on tests");
+    assert.equal(resolveCompactDelaySec({}), 0);
+    assert.equal(resolveCompactDelaySec({ AGY_HERDR_COMPACT_DELAY_SEC: "240" }), 240);
+    assert.equal(resolveHardCeiling({}), 650_000);
+    assert.equal(resolveHardCeiling({ AGY_HERDR_HARD_CEILING: "500K" }), 500_000);
+
+    const dataDir = path.join(tmp, "data");
+    const tpath = path.join(tmp, "transcript.jsonl");
+    fs.writeFileSync(
+      tpath,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "work" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 10_000, cache_read_tokens: 400_000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const spawned = [];
+    const env = {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p5",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-v210",
+      AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir,
+      AGY_HERDR_COMPACT_DELAY_SEC: "240",
+      AGY_HERDR_COMPACT_INSTRUCTIONS: "on",
+    };
+    const payload = {
+      fullyIdle: true,
+      terminationReason: "NO_TOOL_CALL",
+      conversationId: "conv-v210",
+      transcriptPath: tpath,
+      lastUserInput: "work",
+    };
+    handleStop(payload, env, { nowSec: 5000, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+    assert.ok(spawned[0].includes("--delay-sec"));
+    assert.equal(spawned[0][spawned[0].indexOf("--delay-sec") + 1], "240");
+    assert.ok(spawned[0].some((x) => x.startsWith("/compact Compact without calling any tools.")));
+
+    // Duplicate Stop at +150s (< 240s + 15s delayed cooldown) MUST be suppressed
+    handleStop(payload, env, { nowSec: 5150, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1, "Delayed cooldown must prevent stacking duplicate sleeping workers");
+
+    // Crossing hard ceiling (>= 650K) overrides delayed cooldown immediately and bumps dispatch-gen
+    fs.appendFileSync(
+      tpath,
+      `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 3, input_tokens: 10_000, cache_read_tokens: 660_000 })}\n`,
+      "utf8",
+    );
+    handleStop(payload, env, { nowSec: 5160, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[1].includes("--delay-sec"), false);
+    assert.ok(spawned[1].some((x) => x.includes("hard-ceiling(")));
+
+    // Earlier sleeping worker (gen=1) must abort immediately during delay because gen bumped to 2
+    const supersededRc = handleDispatch(spawned[0].slice(2), env, { sleepFn: () => {} });
+    assert.equal(supersededRc, 0);
+    const dispatchLog = fs.readFileSync(path.join(dataDir, "state", "dispatch.log"), "utf8");
+    assert.match(dispatchLog, /superseded_during_delay\(gen=1\)/);
+
+    // A delayed worker whose user sends a new turn mid-delay must also abort cleanly
+    const abortData = path.join(tmp, "data-abort");
+    const abortTp = path.join(tmp, "abort-t.jsonl");
+    fs.writeFileSync(
+      abortTp,
+      `${[
+        JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "work" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 10_000, cache_read_tokens: 400_000 }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const abortEnv = { ...env, AGY_WORKFLOW_HYGIENE_DATA_DIR: abortData, AGY_HERDR_COMPACT_DELAY_SEC: "20" };
+    const abortSpawned = [];
+    handleStop({ ...payload, conversationId: "conv-abort", transcriptPath: abortTp }, abortEnv, {
+      nowSec: 6000,
+      spawnDispatch: (a) => abortSpawned.push(a),
+    });
+    assert.equal(abortSpawned.length, 1);
+    let ticks = 0;
+    handleDispatch(abortSpawned[0].slice(2), abortEnv, {
+      sleepFn: () => {
+        ticks += 1;
+        if (ticks === 1) {
+          fs.appendFileSync(
+            abortTp,
+            `${JSON.stringify({ type: "USER_INPUT", step_index: 3, content: "keep going" })}\n`,
+            "utf8",
+          );
+        }
+      },
+    });
+    assert.equal(ticks, 1);
+    assert.match(fs.readFileSync(path.join(abortData, "state", "dispatch.log"), "utf8"), /aborted_during_delay\(20s\)/);
+
+    // compact-seam --instructions appends default instructions cleanly
+    const reqRes = runRequestCompact(["--instructions", "--reason", "seam"], env);
+    assert.equal(reqRes.code, 0);
+    const parsedReq = JSON.parse(reqRes.stdout);
+    assert.match(parsedReq.command, /^\/compact Compact without calling any tools\./);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

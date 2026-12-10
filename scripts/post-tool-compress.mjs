@@ -39,6 +39,11 @@ export const DEFAULT_MAX_SPILLS = 40;
 export const MAX_OFFLOAD_READ_BYTES = 4 * 1024 * 1024;
 
 const ALLOWED_TOOLS = new Set(["run_command", "call_mcp_tool"]);
+const EAGER_MCP_PREFIX = "mcp_";
+
+export function isCompressibleTool(toolName) {
+  return ALLOWED_TOOLS.has(toolName) || toolName.startsWith(EAGER_MCP_PREFIX);
+}
 const OFFLOAD_FILE_URI_RE =
   /^The tool's output was truncated due to being too long\.\s+You can find the full output in a file at (file:\/\/[^\r\n"'<>]+?\/output\.txt)(?=[.\s"'<>]|$)/i;
 const OFFLOAD_LAYOUT_RE = /(?:^|[\\/])brain[\\/]([^\\/]+)[\\/]\.system_generated[\\/]steps[\\/]\d+[\\/]output\.txt$/i;
@@ -497,7 +502,7 @@ export function handlePostToolUse(payload, env = process.env, opts = {}) {
   try {
     if (!parseBoolEnv(env.AGY_POSTTOOL_COMPRESS, true)) return {};
     const toolName = String(payload?.toolCall?.name || "").trim();
-    if (toolName && !ALLOWED_TOOLS.has(toolName)) return {};
+    if (toolName && !isCompressibleTool(toolName)) return {};
 
     const inlineResult = extractResultString(payload);
     if (!inlineResult) return {};

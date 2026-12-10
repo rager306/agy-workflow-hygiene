@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_COMPACT_INSTRUCTIONS } from "../../../scripts/herdr-compact-hook.mjs";
 import {
   attachStdoutEpipeHandler,
   resolveConversationId,
@@ -19,6 +20,7 @@ export function runRequestCompact(argv, env = process.env) {
   let continueMsg = "";
   let reason = "milestone";
   let cancel = false;
+  let useInstructions = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -26,13 +28,15 @@ export function runRequestCompact(argv, env = process.env) {
       return {
         code: 0,
         stdout:
-          "Usage: node request-compact.mjs [--continue <msg>] [--reason <label>] [--cancel]\n" +
+          "Usage: node request-compact.mjs [--continue <msg>] [--instructions] [--reason <label>] [--cancel]\n" +
           "Schedules or cancels a deferred native /compact inside a Herdr-managed pane.\n",
       };
     }
     if (arg === "--continue") {
       if (i + 1 >= argv.length) return { code: 2, stderr: "error: missing value for --continue\n" };
       continueMsg = argv[++i];
+    } else if (arg === "--instructions") {
+      useInstructions = true;
     } else if (arg === "--reason") {
       if (i + 1 >= argv.length) return { code: 2, stderr: "error: missing value for --reason\n" };
       reason = argv[++i];
@@ -77,8 +81,11 @@ export function runRequestCompact(argv, env = process.env) {
     };
   }
 
-  const cont = continueMsg.trim();
-  const command = cont ? `/compact ${cont}` : "/compact";
+  const cont = continueMsg.replace(/\r?\n+/g, " ").trim();
+  const suffixParts = [];
+  if (useInstructions) suffixParts.push(DEFAULT_COMPACT_INSTRUCTIONS);
+  if (cont) suffixParts.push(cont);
+  const command = suffixParts.length > 0 ? `/compact ${suffixParts.join(" ")}` : "/compact";
   const payload = {
     conversation_id: convId,
     pane_id: env.HERDR_PANE_ID,

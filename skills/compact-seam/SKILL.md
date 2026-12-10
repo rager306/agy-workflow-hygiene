@@ -21,6 +21,12 @@ Schedule a clean turn-boundary `/compact` so the `Stop` hook dispatches compacti
    node scripts/request-compact.mjs --reason milestone
    ```
 
+   To include the 7-rule compaction hygiene instructions (no tool calls during compaction, non-authorizing separation, verbatim red-lines/paths/errors, boilerplate deduplication for `#2407`):
+
+   ```bash
+   node scripts/request-compact.mjs --instructions --reason milestone
+   ```
+
    To automatically resume with a follow-up step right after compaction:
 
    ```bash
@@ -34,5 +40,9 @@ Schedule a clean turn-boundary `/compact` so the `Stop` hook dispatches compacti
    ```
 
 3. Finish your turn cleanly without calling further tools. The `Stop` hook in `workflow-hygiene` will verify that the pane is idle with an empty prompt box and dispatch `/compact`.
+
+Optional env tuning for automatic threshold compaction in Herdr:
+- `AGY_HERDR_COMPACT_INSTRUCTIONS=on` (or custom single-line text): append compact hygiene rules to automatic threshold `/compact` dispatches.
+- `AGY_HERDR_COMPACT_DELAY_SEC=240`: cache-aware idle delay before automatic threshold compaction (cancels automatically if a new user turn arrives; bypassed immediately once context reaches `AGY_HERDR_HARD_CEILING`, default `650K`).
 
 Outside Herdr (Windows IDE, Desktop App, or plain CLI), skip the script and suggest `/compact` directly to the user.

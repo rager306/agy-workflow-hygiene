@@ -29,9 +29,17 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const RULES_BUDGET_TOKENS = 20_000;
 export const RULES_WARN_TOKENS = 15_000;
+export const RULE_FILE_MAX_BYTES = 24_000;
 export const MCP_SERVERS_WARN = 6;
 export const MCP_SCHEMAS_WARN = 60;
 export const MCP_SCHEMA_BYTES_WARN = 50_000;
+export const MCP_TOOL_NAME_MAX_CHARS = 64;
+export const HUB_DB_BLOAT_BYTES = 50 * 1024 * 1024;
+export const SKILLS_WARN_ACTIVE = 40;
+export const SKILLS_WARN_CHARS = 16_000;
+
+const ALLOWED_PLUGIN_DOTDIRS = new Set([".git", ".github", ".agents", ".claude", ".vscode"]);
+const SCRIPT_EXTS = new Set([".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".ps1", ".rb"]);
 
 const FLAT_LIFECYCLE_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
 const GROUPED_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
@@ -44,6 +52,112 @@ function hasSchemaUnionKey(val, depth = 0) {
     if (hasSchemaUnionKey(v, depth + 1)) return true;
   }
   return false;
+}
+
+function findDotdirOrPycacheArtifacts(pluginDir) {
+  const hits = [];
+  const walk = (dir, depth) => {
+    if (depth > 3 || hits.length >= 5) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (hits.length >= 5 || ent.isSymbolicLink()) continue;
+      if (ent.name === "node_modules") continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === "__pycache__") {
+          hits.push(path.relative(pluginDir, full).replace(/\\/g, "/"));
+          continue;
+        }
+        if (ent.name.startsWith(".") && !ALLOWED_PLUGIN_DOTDIRS.has(ent.name)) {
+          // Flag hidden dot-directories containing scripts (agy 1.5.28 validate warning)
+          try {
+            const inner = fs.readdirSync(full);
+            if (inner.some((f) => SCRIPT_EXTS.has(path.extname(f).toLowerCase()))) {
+              hits.push(path.relative(pluginDir, full).replace(/\\/g, "/"));
+            }
+          } catch {}
+          continue;
+        }
+        if (!ent.name.startsWith(".")) walk(full, depth + 1);
+      }
+    }
+  };
+  walk(pluginDir, 0);
+  return hits;
+}
+
+function scanDoctorSkillDir(dir, sourceLabel, state) {
+  if (!dir || !fs.existsSync(dir)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+    const sm = path.join(dir, ent.name, "SKILL.md");
+    try {
+      if (!fs.statSync(sm).isFile()) continue;
+    } catch {
+      continue;
+    }
+    let resolved = sm;
+    try {
+      resolved = fs.realpathSync(sm);
+    } catch {}
+    if (state.seen.has(resolved)) continue;
+    state.seen.add(resolved);
+    let name = ent.name;
+    let descLen = 0;
+    let manualOnly = false;
+    try {
+      const raw = stripBom(fs.readFileSync(sm, "utf8"));
+      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+      if (fm) {
+        const nm = /^name:\s*(.+)$/m.exec(fm[1]);
+        if (nm?.[1]) {
+          name =
+            nm[1]
+              .trim()
+              .replace(/^["']|["']$/g, "")
+              .trim() || name;
+        }
+        manualOnly = /^disable-model-invocation:\s*["']?true["']?\s*$/im.test(fm[1]);
+        const fmLines = fm[1].split(/\r?\n/);
+        for (let i = 0; i < fmLines.length; i += 1) {
+          const dm = /^description:\s*(.*)$/.exec(fmLines[i]);
+          if (!dm) continue;
+          const v = dm[1].trim();
+          if (v === "" || /^[>|](?:[+-]|\d)*$/.test(v)) {
+            const parts = [];
+            for (let j = i + 1; j < fmLines.length; j += 1) {
+              if (/^\s+/.test(fmLines[j]) || fmLines[j].trim() === "") {
+                const t = fmLines[j].trim();
+                if (t) parts.push(t);
+              } else break;
+            }
+            descLen = parts.join(" ").length;
+          } else {
+            descLen = v.replace(/^["']|["']$/g, "").trim().length;
+          }
+          break;
+        }
+      }
+    } catch {}
+    const sources = state.byName.get(name) || [];
+    if (!sources.includes(sourceLabel)) sources.push(sourceLabel);
+    state.byName.set(name, sources);
+    if (!manualOnly) {
+      state.activeCount += 1;
+      state.promptChars += name.length + sm.length + descLen;
+    }
+  }
 }
 
 function listMdFiles(dir) {
@@ -127,7 +241,7 @@ function auditHooksFile(filePath, findings) {
           severity: "ERROR",
           code: "pretooluse-empty-object-deny",
           target: filePath,
-          message: `${groupName}.PreToolUse fails open with {} without an explicit "decision" (Antigravity treats {} in PreToolUse as deny).`,
+          message: `${groupName}.PreToolUse fails open with {} without an explicit "decision" (still denies all tools in headless \`agy -p\` [#2427], org hooks, and agy < 1.5.25 even though interactive 1.5.25+/App v2.39 fail open on hook errors).`,
         });
       }
     }
@@ -248,6 +362,18 @@ export function runDoctor(opts = {}) {
     }
   }
 
+  for (const pl of allPlugins) {
+    const dotHits = findDotdirOrPycacheArtifacts(pl.dir);
+    if (dotHits.length > 0) {
+      findings.push({
+        severity: "WARN",
+        code: "plugin-dotdir-or-pycache",
+        target: pl.dir,
+        message: `Plugin "${pl.name}" contains hidden dot-dir script(s) or __pycache__ (${dotHits.join(", ")}), which triggers \`agy plugin validate\` warnings on agy >= 1.5.28.`,
+      });
+    }
+  }
+
   // 2. 4x custom-agent quota trap check (#1890)
   const agentRoots = [path.join(homeDir, ".agents", "agents")];
   if (workspace) agentRoots.push(path.join(workspace, ".agents", "agents"));
@@ -299,6 +425,14 @@ export function runDoctor(opts = {}) {
       const bytes = Buffer.byteLength(content, "utf8");
       totalRuleBytes += bytes;
       activeRuleFiles.push({ path: resolved, bytes, estTokens: Math.ceil(bytes / 4) });
+      if (bytes > RULE_FILE_MAX_BYTES) {
+        findings.push({
+          severity: "WARN",
+          code: "rule-file-size-cap",
+          target: resolved,
+          message: `Always-on rule file ${path.basename(resolved)} is ${bytes.toLocaleString()} bytes (> ${RULE_FILE_MAX_BYTES.toLocaleString()}-byte per-file cap) and risks truncation.`,
+        });
+      }
     } catch {
       // ignore unreadable file
     }
@@ -317,6 +451,41 @@ export function runDoctor(opts = {}) {
       code: "rules-budget-high",
       target: "rules",
       message: `Estimated always_on rules footprint (~${estRuleTokens.toLocaleString()} / 20,000 tokens across ${activeRuleFiles.length} files) is above 75% of defaultRulesBudget.`,
+    });
+  }
+
+  // 3b. Skill discovery across ~/.agents/skills (1.5.16 / App v2.36+), config/skills, workspace, and plugins
+  const skillState = { seen: new Set(), byName: new Map(), activeCount: 0, promptChars: 0 };
+  scanDoctorSkillDir(path.join(homeDir, ".agents", "skills"), "~/.agents/skills", skillState);
+  scanDoctorSkillDir(path.join(configDir, "skills"), "~/.gemini/config/skills", skillState);
+  scanDoctorSkillDir(path.join(geminiHome, "skills"), "~/.gemini/skills", skillState);
+  if (workspace) {
+    scanDoctorSkillDir(path.join(workspace, ".agents", "skills"), ".agents/skills", skillState);
+  }
+  for (const pl of allPlugins) {
+    scanDoctorSkillDir(path.join(pl.dir, "skills"), `plugin:${pl.name}`, skillState);
+  }
+  const duplicateSkills = [...skillState.byName.entries()]
+    .filter(([, sources]) => sources.length > 1)
+    .map(([name, sources]) => ({ name, sources }));
+  if (duplicateSkills.length > 0) {
+    const sample = duplicateSkills
+      .slice(0, 5)
+      .map((d) => `${d.name} (${d.sources.join(" + ")})`)
+      .join(", ");
+    findings.push({
+      severity: "WARN",
+      code: "duplicate-skill",
+      target: path.join(homeDir, ".agents", "skills"),
+      message: `Found ${duplicateSkills.length} duplicate skill name(s) across skill roots: ${sample}.`,
+    });
+  }
+  if (skillState.activeCount >= SKILLS_WARN_ACTIVE || skillState.promptChars >= SKILLS_WARN_CHARS) {
+    findings.push({
+      severity: "INFO",
+      code: "skills-turn1-bloat",
+      target: path.join(homeDir, ".agents", "skills"),
+      message: `${skillState.activeCount} active skills (~${Math.ceil(skillState.promptChars / 4).toLocaleString()} tok metadata) inflate Turn-1 prompt; set \`disable-model-invocation: true\` on unused skills.`,
     });
   }
 
@@ -353,9 +522,14 @@ export function runDoctor(opts = {}) {
   const mcpCfg = readJsonFileSafe(mcpCfgPath);
   const hasMcpConfig = Boolean(mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object");
   const enabledServers = [];
+  const disabledServers = new Set();
+  let firstDisabledTarget = "";
   if (mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object") {
     for (const [name, cfg] of Object.entries(mcpCfg.mcpServers)) {
-      if (cfg && typeof cfg === "object" && cfg.disabled !== true) {
+      if (cfg && typeof cfg === "object" && cfg.disabled === true) {
+        disabledServers.add(name);
+        if (!firstDisabledTarget) firstDisabledTarget = mcpCfgPath;
+      } else if (cfg && typeof cfg === "object") {
         enabledServers.push(name);
       }
     }
@@ -372,10 +546,16 @@ export function runDoctor(opts = {}) {
     if (extraCfg?.mcpServers && typeof extraCfg.mcpServers === "object") {
       for (const [name, cfg] of Object.entries(extraCfg.mcpServers)) {
         configuredServers.add(name);
-        if (cfg && typeof cfg === "object" && cfg.disabled !== true) enabledServerSet.add(name);
+        if (cfg && typeof cfg === "object" && cfg.disabled === true) {
+          disabledServers.add(name);
+          if (!firstDisabledTarget) firstDisabledTarget = cfgPath;
+        } else if (cfg && typeof cfg === "object") {
+          enabledServerSet.add(name);
+        }
       }
     }
   }
+  const pluginMcpPrefixes = new Map();
   for (const pl of allPlugins) {
     const pluginMcpSources = [
       pl.manifest?.mcpServers,
@@ -386,11 +566,13 @@ export function runDoctor(opts = {}) {
     for (const src of pluginMcpSources) {
       if (!src || typeof src !== "object") continue;
       for (const [srvName, cfg] of Object.entries(src)) {
+        const combinedKey = `${pl.name}_${srvName}`;
         configuredServers.add(srvName);
-        configuredServers.add(`${pl.name}_${srvName}`);
+        configuredServers.add(combinedKey);
         if (!cfg || typeof cfg !== "object" || cfg.disabled !== true) {
           enabledServerSet.add(srvName);
-          enabledServerSet.add(`${pl.name}_${srvName}`);
+          enabledServerSet.add(combinedKey);
+          pluginMcpPrefixes.set(combinedKey, `mcp_${combinedKey}_`);
         }
       }
     }
@@ -398,6 +580,7 @@ export function runDoctor(opts = {}) {
 
   const uniqueSchemas = new Map();
   const anyOfSchemaTools = [];
+  const overlongPluginTools = [];
   const staleCacheDirs = [];
   const seenStaleNames = new Set();
   const mcpRoots = new Set();
@@ -437,6 +620,13 @@ export function runDoctor(opts = {}) {
             }
           } catch {}
           uniqueSchemas.set(key, size);
+          const pluginPrefix = pluginMcpPrefixes.get(srv.name);
+          if (pluginPrefix) {
+            const fullToolName = `${pluginPrefix}${f.replace(/\.json$/i, "")}`;
+            if (fullToolName.length > MCP_TOOL_NAME_MAX_CHARS) {
+              overlongPluginTools.push(fullToolName);
+            }
+          }
         }
       }
     } catch {
@@ -447,6 +637,25 @@ export function runDoctor(opts = {}) {
   let cachedSchemaBytes = 0;
   for (const sz of uniqueSchemas.values()) cachedSchemaBytes += sz;
 
+  if (disabledServers.size > 0) {
+    const list = [...disabledServers].sort();
+    findings.push({
+      severity: "WARN",
+      code: "mcp-disabled-acp-bug",
+      target: firstDisabledTarget || mcpCfgPath,
+      message: `${list.length} MCP server(s) marked "disabled": true (${list.slice(0, 6).join(", ")}); \`agy acp\` (#2446) and headless \`agy -p\` (#1088) still spawn disabled entries — remove unused entries if using ACP/headless mode.`,
+    });
+  }
+  const longPrefixes = [...pluginMcpPrefixes.values()].filter((p) => p.length >= 52);
+  if (overlongPluginTools.length > 0 || longPrefixes.length > 0) {
+    const sample = (overlongPluginTools.length > 0 ? overlongPluginTools : longPrefixes).slice(0, 3).join(", ");
+    findings.push({
+      severity: "WARN",
+      code: "mcp-plugin-tool-name-64char",
+      target: path.join(configDir, "plugins"),
+      message: `Plugin-bundled MCP tool name(s)/prefix exceed or threaten Antigravity's 64-char \`mcp_<plugin>_<server>_<tool>\` limit (agy >= 1.5.25): ${sample}.`,
+    });
+  }
   if (staleCacheDirs.length > 0) {
     findings.push({
       severity: "WARN",
@@ -460,7 +669,7 @@ export function runDoctor(opts = {}) {
       severity: "WARN",
       code: "mcp-eager-budget-risk",
       target: path.join(configDir, "mcp_config.json"),
-      message: `Enabled MCP tool schemas total ${(cachedSchemaBytes / 1024).toFixed(1)} KiB (~${Math.ceil(cachedSchemaBytes / 4).toLocaleString()} tok); large eager schema sets risk silent tool eviction under Antigravity ACP (~53 KiB cap).`,
+      message: `Enabled MCP tool schemas total ${(cachedSchemaBytes / 1024).toFixed(1)} KiB (~${Math.ceil(cachedSchemaBytes / 4).toLocaleString()} tok); agy >= 1.5.26 defaults ACP to lazy MCP loading, but eager servers or older CLI releases risk silent tool eviction (~53 KiB cap).`,
     });
   }
   if (enabledServers.length >= MCP_SERVERS_WARN || cachedToolSchemas >= MCP_SCHEMAS_WARN) {
@@ -486,7 +695,9 @@ export function runDoctor(opts = {}) {
   const hubDirs = new Set([path.join(geminiHome, "antigravity")]);
   if (env.ANTIGRAVITY_APP_DATA_DIR) hubDirs.add(path.resolve(env.ANTIGRAVITY_APP_DATA_DIR));
   const badHubFiles = [];
+  const bloatedHubFiles = [];
   let firstBadHubTarget = "";
+  let firstBloatedHubTarget = "";
   for (const hubDir of hubDirs) {
     for (const fname of ["agyhub_summaries_proto.pb", "conversation_summaries.db"]) {
       const fpath = path.join(hubDir, fname);
@@ -496,6 +707,9 @@ export function runDoctor(opts = {}) {
         if (st.isFile() && st.size === 0) {
           badHubFiles.push(fname);
           if (!firstBadHubTarget) firstBadHubTarget = fpath;
+        } else if (st.isFile() && st.size >= HUB_DB_BLOAT_BYTES) {
+          bloatedHubFiles.push(`${fname} (${(st.size / (1024 * 1024)).toFixed(1)} MiB)`);
+          if (!firstBloatedHubTarget) firstBloatedHubTarget = fpath;
         }
       } catch {
         badHubFiles.push(fname);
@@ -509,6 +723,14 @@ export function runDoctor(opts = {}) {
       code: "hub-db-corrupt-or-empty",
       target: firstBadHubTarget,
       message: `Antigravity Hub summary store file(s) are empty/unreadable (${[...new Set(badHubFiles)].join(", ")}); deleting them lets Hub rebuild cleanly if experiencing exit-code-2 crash loops.`,
+    });
+  }
+  if (bloatedHubFiles.length > 0) {
+    findings.push({
+      severity: "WARN",
+      code: "hub-db-bloat",
+      target: firstBloatedHubTarget,
+      message: `Antigravity Hub summary store file(s) are bloated: ${bloatedHubFiles.join(", ")} (long-lived sessions/subagents can grow SQLite/memory [#2430]; prune old conversations).`,
     });
   }
 
@@ -559,6 +781,9 @@ export function runDoctor(opts = {}) {
       estRuleTokens,
       rulesBudgetTokens: RULES_BUDGET_TOKENS,
       enabledMcpServers: enabledServers.length,
+      disabledMcpServers: disabledServers.size,
+      activeSkills: skillState.activeCount,
+      duplicateSkills: duplicateSkills.length,
       cachedMcpToolSchemas: cachedToolSchemas,
       cachedMcpSchemaBytes: cachedSchemaBytes,
       mcpAnyOfSchemas: anyOfSchemaTools.length,

@@ -262,3 +262,63 @@ test("agy-doctor detects 4x custom agents, 20K rules budget, duplicate plugins, 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.10.0 agy-doctor checks ~/.agents/skills duplicates, disabled MCP ACP bug, 24KB rule cap, 64-char plugin MCP prefix, dotdir/__pycache__, and bloated hub DB", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-doctor-v210-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const cfgDir = path.join(geminiHome, "config");
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(tmp, ".agents", "skills", "shared-skill"), { recursive: true });
+    fs.mkdirSync(path.join(cfgDir, "plugins", "long-plugin-name-for-mcp-prefix-test", "skills", "shared-skill"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(cfgDir, "plugins", "long-plugin-name-for-mcp-prefix-test", "__pycache__"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(ws, ".agents", "rules"), { recursive: true });
+
+    fs.writeFileSync(path.join(tmp, ".agents", "skills", "shared-skill", "SKILL.md"), "---\nname: shared-skill\n---\n");
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "long-plugin-name-for-mcp-prefix-test", "skills", "shared-skill", "SKILL.md"),
+      "---\nname: shared-skill\n---\n",
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "long-plugin-name-for-mcp-prefix-test", "plugin.json"),
+      JSON.stringify({
+        name: "long-plugin-name-for-mcp-prefix-test",
+        version: "1.0.0",
+        mcpServers: { "very-long-server-name": { command: "node" } },
+      }),
+    );
+
+    // >24KB single rule file
+    fs.writeFileSync(path.join(ws, ".agents", "rules", "huge.md"), "x".repeat(25_000), "utf8");
+
+    // Disabled MCP server triggers #2446/#1088 warning
+    fs.writeFileSync(
+      path.join(cfgDir, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "off-srv": { command: "node", disabled: true } } }),
+    );
+
+    // Bloated >= 50 MiB Hub DB
+    fs.mkdirSync(path.join(geminiHome, "antigravity"), { recursive: true });
+    const dbPath = path.join(geminiHome, "antigravity", "conversation_summaries.db");
+    const fd = fs.openSync(dbPath, "w");
+    fs.ftruncateSync(fd, 51 * 1024 * 1024);
+    fs.closeSync(fd);
+
+    const report = runDoctor({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp, workspace: ws });
+    const codes = new Set(report.findings.map((f) => f.code));
+    assert.equal(codes.has("duplicate-skill"), true);
+    assert.equal(codes.has("rule-file-size-cap"), true);
+    assert.equal(codes.has("mcp-disabled-acp-bug"), true);
+    assert.equal(codes.has("mcp-plugin-tool-name-64char"), true);
+    assert.equal(codes.has("plugin-dotdir-or-pycache"), true);
+    assert.equal(codes.has("hub-db-bloat"), true);
+    assert.equal(report.summary.disabledMcpServers, 1);
+    assert.equal(report.summary.duplicateSkills, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

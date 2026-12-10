@@ -23,7 +23,7 @@ test("plugin.json and hooks.json are valid, zero custom agents, and zero active 
   assert.ok(group);
   assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
   assert.ok(Array.isArray(group.PostToolUse) && group.PostToolUse.length === 1);
-  assert.equal(group.PostToolUse[0].matcher, "run_command|call_mcp_tool");
+  assert.equal(group.PostToolUse[0].matcher, "run_command|call_mcp_tool|mcp_.*");
   assert.ok(Array.isArray(group.PostToolUse[0].hooks) && group.PostToolUse[0].hooks.length === 1);
   assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
   assert.ok(Array.isArray(group.PostInvocation) && group.PostInvocation.length === 1);

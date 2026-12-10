@@ -34,6 +34,10 @@ const HIGH_CONTEXT_IMAGE_THRESHOLD = 150_000;
 const CACHE_DROP_MIN_PREV = 25_000;
 const CACHE_DROP_MIN_UNCACHED = 25_000;
 const IDLE_WAKEUP_MIN_SEC = 1_500;
+const COMPACT_PREMATURE_SEC = 300;
+const COMPACT_DORMANT_SEC = 86_400;
+const COMPACT_LOW_SAVING_RATIO = 0.5;
+const DEFAULT_DAYS_SESSION_CAP = 5_000;
 const COMPRESSED_HEADER_RE =
   /^\[Compressed by workflow-hygiene@[^:]+:\s*([\d,]+)\s+chars\s*\/\s*[\d,]+\s+lines\s*->\s*([\d,]+)\s+chars\b/m;
 const OVERSIZED_STEP_BYTES = 10_240;
@@ -360,37 +364,7 @@ function topEntries(map, limit) {
   return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
 }
 
-export function findTranscripts({
-  brainDir = null,
-  surface = "all",
-  sessions = 10,
-  days = null,
-  conversation = null,
-  rootOnly = false,
-  env = process.env,
-  homeDir,
-  nowMs = Date.now(),
-} = {}) {
-  const roots = discoverBrainDirs({ brainDir, surface, env, homeDir });
-  if (conversation) {
-    if (/[/\\]/.test(conversation) || conversation === "." || conversation === "..") {
-      return [];
-    }
-    for (const root of roots) {
-      const candidate = path.join(root.dir, conversation, ".system_generated", "logs", "transcript.jsonl");
-      try {
-        const st = fs.statSync(candidate);
-        if (st.isFile()) {
-          return [{ surface: root.surface, path: candidate, mtimeMs: st.mtimeMs }];
-        }
-      } catch {
-        // skip
-      }
-    }
-    return [];
-  }
-
-  const minMtimeMs = typeof days === "number" && Number.isFinite(days) && days > 0 ? nowMs - days * 86_400_000 : 0;
+function scanRootsForTranscripts(roots, { minMtimeMs, rootOnly }) {
   const found = [];
   for (const root of roots) {
     let entries;
@@ -414,8 +388,66 @@ export function findTranscripts({
       }
     }
   }
+  return found;
+}
+
+export function findTranscriptsWithMeta({
+  brainDir = null,
+  surface = "all",
+  sessions = 10,
+  days = null,
+  conversation = null,
+  rootOnly = false,
+  env = process.env,
+  homeDir,
+  nowMs = Date.now(),
+} = {}) {
+  const roots = discoverBrainDirs({ brainDir, surface, env, homeDir });
+  if (conversation) {
+    if (/[/\\]/.test(conversation) || conversation === "." || conversation === "..") {
+      return { entries: [], totalMatched: 0, truncated: false };
+    }
+    const probeRoots =
+      surface.toLowerCase() === "ide"
+        ? [...roots, ...discoverBrainDirs({ brainDir, surface: "app", env, homeDir })]
+        : roots;
+    const seenRoot = new Set();
+    for (const root of probeRoots) {
+      if (seenRoot.has(root.dir)) continue;
+      seenRoot.add(root.dir);
+      const candidate = path.join(root.dir, conversation, ".system_generated", "logs", "transcript.jsonl");
+      try {
+        const st = fs.statSync(candidate);
+        if (st.isFile()) {
+          return {
+            entries: [{ surface: root.surface, path: candidate, mtimeMs: st.mtimeMs }],
+            totalMatched: 1,
+            truncated: false,
+          };
+        }
+      } catch {
+        // skip
+      }
+    }
+    return { entries: [], totalMatched: 0, truncated: false };
+  }
+
+  const minMtimeMs = typeof days === "number" && Number.isFinite(days) && days > 0 ? nowMs - days * 86_400_000 : 0;
+  let found = scanRootsForTranscripts(roots, { minMtimeMs, rootOnly });
+  // On Linux Desktop 2.0, IDE/App transcripts live under `~/.gemini/antigravity/brain` while `antigravity-ide/brain` is empty/absent.
+  if (found.length === 0 && !brainDir && surface.toLowerCase() === "ide") {
+    const appRoots = discoverBrainDirs({ brainDir, surface: "app", env, homeDir });
+    found = scanRootsForTranscripts(appRoots, { minMtimeMs, rootOnly });
+  }
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return found.slice(0, sessions);
+  const totalMatched = found.length;
+  const limit = sessions === 0 || sessions === Number.POSITIVE_INFINITY ? totalMatched : Math.max(1, sessions);
+  const entries = found.slice(0, limit);
+  return { entries, totalMatched, truncated: totalMatched > entries.length };
+}
+
+export function findTranscripts(opts = {}) {
+  return findTranscriptsWithMeta(opts).entries;
 }
 
 function makeRoleBucket() {
@@ -483,6 +515,34 @@ export function auditTranscriptFiles(transcriptEntries) {
   let modelSwitches = 0;
   let compressorHits = 0;
   let compressorSavedChars = 0;
+  const compactions = {
+    total: 0,
+    measured: 0,
+    lowSaving: 0,
+    premature: 0,
+    dormant: 0,
+    totalBefore: 0,
+    totalAfter: 0,
+    events: [],
+  };
+  const bySurface = new Map();
+  const getSurfaceBucket = (surf) => {
+    const key = surf || "unknown";
+    let b = bySurface.get(key);
+    if (!b) {
+      b = {
+        sessions: 0,
+        turns: 0,
+        toolTurns: 0,
+        genuineSingleToolTurns: 0,
+        modelSwitches: 0,
+        editTotal: 0,
+        editErrors: 0,
+      };
+      bySurface.set(key, b);
+    }
+    return b;
+  };
 
   const loopSignals = {
     streaksGe3: 0,
@@ -509,6 +569,7 @@ export function auditTranscriptFiles(transcriptEntries) {
   let grepCmds = 0;
   let cbmCalls = 0;
   const mcpServerCalls = new Map();
+  const eagerMcpToolNames = new Set();
 
   let manageStatusPolls = 0;
   let manageStatusStandaloneTurns = 0;
@@ -533,6 +594,8 @@ export function auditTranscriptFiles(transcriptEntries) {
     const isSub = isSubagentTranscript(tpath);
     const roleBucket = isSub ? subagentStats : rootStats;
     roleBucket.sessions += 1;
+    const surfBucket = getSurfaceBucket(item.surface);
+    surfBucket.sessions += 1;
 
     const pending = [];
     const loadedReads = new Map();
@@ -542,6 +605,11 @@ export function auditTranscriptFiles(transcriptEntries) {
     let prevNonPlannerCause = "other";
     let sessionTurns = 0;
     let subModel = "";
+    let lastActiveTokens = 0;
+    let lastPlannerTs = Number.NaN;
+    let prevCkptTs = Number.NaN;
+    let sessionStartTs = Number.NaN;
+    let pendingCompaction = null;
     let currentGenuineStreak = 0;
     const flushStreak = () => {
       if (currentGenuineStreak >= 3) singleStreaksGe3 += 1;
@@ -581,6 +649,18 @@ export function auditTranscriptFiles(transcriptEntries) {
       const evType = ev.type || "";
       if (evType === "CHECKPOINT") {
         checkpoints += 1;
+        compactions.total += 1;
+        const ckptTs = ev.created_at ? Date.parse(ev.created_at) : Number.NaN;
+        pendingCompaction = {
+          convId: convId.slice(0, 8),
+          step: ev.step_index ?? sessionTurns,
+          beforeTokens: lastActiveTokens,
+          ckptTs,
+          prevTs: lastPlannerTs,
+          prevCkptTs,
+          sessionStartTs,
+        };
+        if (!Number.isNaN(ckptTs)) prevCkptTs = ckptTs;
         prevPlanner = null;
         prevModel = "";
         prevNonPlannerCause = "other";
@@ -600,10 +680,61 @@ export function auditTranscriptFiles(transcriptEntries) {
         totalTurns += 1;
         sessionTurns += 1;
         roleBucket.turns += 1;
+        surfBucket.turns += 1;
 
         const uIn = Number(ev.input_tokens || 0);
         const uCr = Number(ev.cache_read_tokens || 0);
         const uOut = Number(ev.output_tokens || 0);
+        const activeNow = uIn + uCr;
+        const curTs = ev.created_at ? Date.parse(ev.created_at) : Number.NaN;
+        if (Number.isNaN(sessionStartTs) && !Number.isNaN(curTs)) sessionStartTs = curTs;
+
+        if (pendingCompaction !== null) {
+          const before = pendingCompaction.beforeTokens;
+          const after = activeNow;
+          const refTs = !Number.isNaN(pendingCompaction.ckptTs) ? pendingCompaction.ckptTs : curTs;
+          const sincePrevCkpt =
+            !Number.isNaN(refTs) && !Number.isNaN(pendingCompaction.prevCkptTs)
+              ? (refTs - pendingCompaction.prevCkptTs) / 1000
+              : Number.NaN;
+          const sinceStart =
+            !Number.isNaN(refTs) && !Number.isNaN(pendingCompaction.sessionStartTs)
+              ? (refTs - pendingCompaction.sessionStartTs) / 1000
+              : Number.NaN;
+          const idleGap =
+            !Number.isNaN(refTs) && !Number.isNaN(pendingCompaction.prevTs)
+              ? (refTs - pendingCompaction.prevTs) / 1000
+              : Number.NaN;
+          const isPremature =
+            (!Number.isNaN(sincePrevCkpt) && sincePrevCkpt <= COMPACT_PREMATURE_SEC) ||
+            (Number.isNaN(pendingCompaction.prevCkptTs) &&
+              !Number.isNaN(sinceStart) &&
+              sinceStart <= COMPACT_PREMATURE_SEC);
+          const isDormant = !Number.isNaN(idleGap) && idleGap >= COMPACT_DORMANT_SEC;
+          let isLowSaving = false;
+          if (before > 0) {
+            compactions.measured += 1;
+            compactions.totalBefore += before;
+            compactions.totalAfter += after;
+            isLowSaving = after / before > COMPACT_LOW_SAVING_RATIO;
+            if (isLowSaving) compactions.lowSaving += 1;
+          }
+          if (isPremature) compactions.premature += 1;
+          if (isDormant) compactions.dormant += 1;
+          compactions.events.push({
+            convId: pendingCompaction.convId,
+            step: pendingCompaction.step,
+            beforeTokens: before,
+            afterTokens: after,
+            lowSaving: isLowSaving,
+            premature: isPremature,
+            dormant: isDormant,
+          });
+          pendingCompaction = null;
+        }
+        lastActiveTokens = activeNow;
+        if (!Number.isNaN(curTs)) lastPlannerTs = curTs;
+
         uncachedIn += uIn;
         cacheRead += uCr;
         outTok += uOut;
@@ -623,6 +754,7 @@ export function auditTranscriptFiles(transcriptEntries) {
           const curModel = String(ev.model);
           if (prevModel && curModel !== prevModel) {
             modelSwitches += 1;
+            surfBucket.modelSwitches += 1;
           }
           prevModel = curModel;
         }
@@ -631,8 +763,6 @@ export function auditTranscriptFiles(transcriptEntries) {
         const curToolLabels = toolCalls
           .slice(0, 3)
           .map((tc) => summarizeToolLabel(tc.name || "", parseArgsObj(tc.args)));
-
-        const curTs = ev.created_at ? Date.parse(ev.created_at) : Number.NaN;
         if (
           prevPlanner !== null &&
           prevPlanner.cacheRead >= CACHE_DROP_MIN_PREV &&
@@ -694,6 +824,7 @@ export function auditTranscriptFiles(transcriptEntries) {
 
         toolTurns += 1;
         roleBucket.toolTurns += 1;
+        surfBucket.toolTurns += 1;
         if (toolCalls.length === 1) {
           singleToolTurns += 1;
           roleBucket.singleToolTurns += 1;
@@ -707,6 +838,7 @@ export function auditTranscriptFiles(transcriptEntries) {
             flushStreak();
           } else {
             genuineSingleToolTurns += 1;
+            surfBucket.genuineSingleToolTurns += 1;
             singleUncachedIn += uIn;
             singleCacheRead += uCr;
             inc(genuineSingleToolKinds, name0);
@@ -792,7 +924,10 @@ export function auditTranscriptFiles(transcriptEntries) {
           } else if (name === "manage_task" && targs.Action === "status") {
             manageStatusPolls += 1;
           } else if (EDIT_TOOLS.has(name)) {
-            if (name === "edit_file") editTotal += 1;
+            if (name === "edit_file") {
+              editTotal += 1;
+              surfBucket.editTotal += 1;
+            }
             const editPath = normalizeReadPath(targs.Path || targs.TargetFile || targs.path || "");
             if (editPath) loadedReads.delete(editPath);
             passedVerifyCmds.clear();
@@ -815,6 +950,11 @@ export function auditTranscriptFiles(transcriptEntries) {
                 mcpIndexStatusPolls += 1;
               }
             }
+          } else if (name.startsWith("mcp_")) {
+            eagerMcpToolNames.add(name);
+            if (name.startsWith("mcp_codebase-memory-mcp_")) {
+              cbmCalls += 1;
+            }
           }
           pending.push([name, kind, meta]);
         }
@@ -823,7 +963,7 @@ export function auditTranscriptFiles(transcriptEntries) {
         if (pending.length === 0) continue;
         const [tname, kind, meta] = pending.shift();
         const content = String(ev.content || "");
-        if (tname === "run_command" || tname === "call_mcp_tool") {
+        if (tname === "run_command" || tname === "call_mcp_tool" || tname.startsWith("mcp_")) {
           const compMatch = COMPRESSED_HEADER_RE.exec(content);
           if (compMatch) {
             const before = Number.parseInt(compMatch[1].replace(/,/g, ""), 10);
@@ -876,6 +1016,7 @@ export function auditTranscriptFiles(transcriptEntries) {
               (content.toLowerCase().includes("target") && content.toLowerCase().includes("not found"))
             ) {
               editErrors += 1;
+              surfBucket.editErrors += 1;
             }
           }
           if (stepIdx != null) {
@@ -938,6 +1079,8 @@ export function auditTranscriptFiles(transcriptEntries) {
     modelSwitches,
     compressorHits,
     compressorSavedChars,
+    compactions,
+    bySurface,
     loopSignals,
     totalTurns,
     toolTurns,
@@ -975,6 +1118,7 @@ export function auditTranscriptFiles(transcriptEntries) {
     grepCmds,
     cbmCalls,
     mcpServerCalls,
+    eagerMcpToolNames,
     manageStatusPolls,
     manageStatusStandaloneTurns,
     scheduleStandaloneTurns,
@@ -994,8 +1138,11 @@ export function auditTranscriptFiles(transcriptEntries) {
 export function formatReport(r, opts = {}) {
   const fmt = (n) => Math.round(n).toLocaleString("en-US");
   const lines = [];
+  const truncNote = opts.truncated
+    ? ` [truncated: showing ${r.sessionsCount} of ${opts.totalMatched}; pass --max-sessions 0 for all]`
+    : "";
   lines.push(
-    `# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns) [workflow-hygiene@${PLUGIN_VERSION}]`,
+    `# AGY Token Audit (${r.sessionsCount} sessions, ${r.totalTurns} LLM turns) [workflow-hygiene@${PLUGIN_VERSION}]${truncNote}`,
   );
   lines.push(`- Sessions scanned: ${r.sessionsLabels.join(", ")}`);
   const totalInput = r.uncachedIn + r.cacheRead;
@@ -1066,6 +1213,16 @@ export function formatReport(r, opts = {}) {
       `- Context pressure: avg cache_read/turn=${fmt(avgCr)}, peak=${fmt(peakCr)}, checkpoints=${r.checkpoints} | ` +
         `zero-tool turns=${r.zeroToolTurns}/${r.totalTurns} (${zeroPct}%, cache_read=${fmt(r.zeroToolCacheRead)})`,
     );
+    if (r.compactions?.total > 0 && r.compactions.measured > 0) {
+      const avgBefore = Math.round(r.compactions.totalBefore / r.compactions.measured);
+      const avgAfter = Math.round(r.compactions.totalAfter / r.compactions.measured);
+      const savedPct = avgBefore > 0 ? ((100 * (avgBefore - avgAfter)) / avgBefore).toFixed(1) : "0.0";
+      lines.push(
+        `  - Compaction quality: measured=${r.compactions.measured}/${r.compactions.total} ` +
+          `(avg ${fmt(avgBefore)} -> ${fmt(avgAfter)}, -${savedPct}%) | ` +
+          `low_saving(>50%)=${r.compactions.lowSaving}, premature(<=300s)=${r.compactions.premature}, dormant(>=24h)=${r.compactions.dormant}`,
+      );
+    }
     if (r.sessionsCount === 1 && r.turnCacheReads.length >= 8) {
       const q = Math.floor(r.turnCacheReads.length / 4);
       const qs = [
@@ -1153,6 +1310,16 @@ export function formatReport(r, opts = {}) {
 
   const editErrPct = r.editTotal ? ((100 * r.editErrors) / r.editTotal).toFixed(1) : "0.0";
   lines.push(`- edit_file: total=${r.editTotal}, errors=${r.editErrors} (${editErrPct}%)`);
+  if (r.bySurface instanceof Map && r.bySurface.size > 1) {
+    const parts = [...r.bySurface.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([surf, b]) => {
+        const ePct = b.editTotal ? ((100 * b.editErrors) / b.editTotal).toFixed(1) : "0.0";
+        const sPct = b.toolTurns ? ((100 * b.genuineSingleToolTurns) / b.toolTurns).toFixed(1) : "0.0";
+        return `${surf}(${b.sessions}s, switches=${b.modelSwitches}, edit_err=${ePct}%, single=${sPct}%)`;
+      });
+    lines.push(`- Surface breakdown: ${parts.join(" | ")}`);
+  }
 
   const customSubTotal = [...r.subagentCustomCalls.values()].reduce((a, b) => a + b, 0);
   let subMsg =
@@ -1229,7 +1396,11 @@ export function formatReport(r, opts = {}) {
           .join(", ")}`,
       );
     }
-    const unusedMcp = mcp.enabled.filter((srv) => (r.mcpServerCalls?.get(srv) || 0) === 0);
+    const unusedMcp = mcp.enabled.filter(
+      (srv) =>
+        (r.mcpServerCalls?.get(srv) || 0) === 0 &&
+        !(r.eagerMcpToolNames && [...r.eagerMcpToolNames].some((t) => t.startsWith(`mcp_${srv}_`))),
+    );
     if (unusedMcp.length > 0) {
       lines.push(
         `  - Unused enabled MCP servers (0 calls in window): ${unusedMcp.join(", ")} (tip: agy mcp disable <name>)`,
@@ -1276,11 +1447,11 @@ export function parseCliArgs(argv) {
     } else if (a === "--surface") {
       if (i + 1 >= argv.length) throw new Error("Missing value for --surface");
       opts.surface = argv[++i];
-    } else if (a === "--sessions") {
-      if (i + 1 >= argv.length) throw new Error("Missing value for --sessions");
+    } else if (a === "--sessions" || a === "--max-sessions") {
+      if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
       const parsed = Number.parseInt(argv[++i], 10);
-      if (!Number.isFinite(parsed) || parsed < 1) throw new Error(`Invalid --sessions value: ${argv[i]}`);
-      opts.sessions = parsed;
+      if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid ${a} value: ${argv[i]}`);
+      opts.sessions = parsed === 0 ? Number.POSITIVE_INFINITY : parsed;
     } else if (a === "--days") {
       if (i + 1 >= argv.length) throw new Error("Missing value for --days");
       const parsed = Number.parseFloat(argv[++i]);
@@ -1300,7 +1471,7 @@ export function parseCliArgs(argv) {
     }
   }
   if (opts.sessions === null) {
-    opts.sessions = opts.days !== null ? 500 : 10;
+    opts.sessions = opts.days !== null ? DEFAULT_DAYS_SESSION_CAP : 10;
   }
   return opts;
 }
@@ -1320,11 +1491,11 @@ if (isMain) {
   }
   if (opts?.help) {
     process.stdout.write(
-      "Usage: node audit-sessions.mjs [--sessions N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
+      "Usage: node audit-sessions.mjs [--sessions N] [--max-sessions N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
     );
     process.exitCode = 0;
   } else if (opts) {
-    const transcripts = findTranscripts(opts);
+    const { entries: transcripts, totalMatched, truncated } = findTranscriptsWithMeta(opts);
     if (transcripts.length === 0) {
       process.stderr.write("No Antigravity transcripts found.\n");
       process.exitCode = 1;
@@ -1334,10 +1505,14 @@ if (isMain) {
       const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
       if (opts.json) {
         process.stdout.write(
-          `${JSON.stringify(toJsonSafe({ pluginVersion: PLUGIN_VERSION, report, skillInventory, mcpConfig }), null, 2)}\n`,
+          `${JSON.stringify(
+            toJsonSafe({ pluginVersion: PLUGIN_VERSION, totalMatched, truncated, report, skillInventory, mcpConfig }),
+            null,
+            2,
+          )}\n`,
         );
       } else {
-        process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig })}\n`);
+        process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig, totalMatched, truncated })}\n`);
       }
     }
   }

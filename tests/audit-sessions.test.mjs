@@ -8,9 +8,11 @@ import {
   classifyCmd,
   findDuplicateSkills,
   findTranscripts,
+  findTranscriptsWithMeta,
   formatReport,
   isChainedShellCmd,
   isPotentiallyMutatingShellCmd,
+  parseCliArgs,
   scanMcpConfig,
   scanSkillInventory,
 } from "../skills/token-audit/scripts/audit-sessions.mjs";
@@ -901,6 +903,122 @@ test("auditTranscriptFiles tracks idle_wakeup(>=25m), mid-session model switches
     assert.match(text, /idle_wakeup\(>=25m\)=1\(115,000t\)/);
     assert.match(text, /mid_session_model_switches=1/);
     assert.match(text, /PostToolUse compressed=1 \(saved 9\.8 KiB \/ ~2,632 tok\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.10.0: --surface ide falls back to Desktop 2.0 app brain, findTranscriptsWithMeta flags truncation, and report tracks compaction quality + surface breakdown", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v210-"));
+  try {
+    const cliLog = path.join(tmp, ".gemini", "antigravity-cli", "brain", "cli21000", ".system_generated", "logs");
+    const appLog = path.join(tmp, ".gemini", "antigravity", "brain", "app21000", ".system_generated", "logs");
+    fs.mkdirSync(cliLog, { recursive: true });
+    fs.mkdirSync(appLog, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(cliLog, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          created_at: "2026-12-10T10:00:00Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 10_000,
+          cache_read_tokens: 390_000,
+          output_tokens: 100,
+          tool_calls: [{ name: "mcp_demo_search", args: { q: JSON.stringify("x") } }],
+        }),
+        JSON.stringify({
+          type: "GENERIC",
+          step_index: 2,
+          status: "DONE",
+          content: "[Compressed by workflow-hygiene@2.10.0: 15,000 chars / 200 lines -> 3,000 chars (-80%).]",
+        }),
+        // Premature compaction (120s <= 300s) with low saving (260K / 400K = 65% > 50%)
+        JSON.stringify({ type: "CHECKPOINT", step_index: 3, created_at: "2026-12-10T10:02:00Z" }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 4,
+          created_at: "2026-12-10T10:02:05Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 260_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          tool_calls: [],
+        }),
+        // Dormant compaction (>= 24h later) with healthy saving (40K / 260K)
+        JSON.stringify({ type: "CHECKPOINT", step_index: 5, created_at: "2026-12-12T10:02:05Z" }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 6,
+          created_at: "2026-12-12T10:02:10Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 40_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          tool_calls: [],
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    fs.writeFileSync(
+      path.join(appLog, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          created_at: "2026-12-10T11:00:00Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 20_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          tool_calls: [{ name: "edit_file", args: { Path: JSON.stringify("/repo/a.mjs") } }],
+        }),
+        JSON.stringify({ type: "GENERIC", step_index: 2, status: "ERROR", error: "target not found" }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 3,
+          created_at: "2026-12-10T11:00:20Z",
+          model: "gemini-4-flash",
+          input_tokens: 25_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          tool_calls: [],
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    // --surface ide falls back to antigravity/brain when antigravity-ide/brain is absent
+    const ideFallback = findTranscripts({ homeDir: tmp, env: {}, surface: "ide", sessions: 10 });
+    assert.equal(ideFallback.length, 1);
+    assert.equal(ideFallback[0].surface, "app");
+
+    // Truncation metadata and --max-sessions 0 unlimited parsing
+    const metaTrunc = findTranscriptsWithMeta({ homeDir: tmp, env: {}, surface: "all", sessions: 1 });
+    assert.equal(metaTrunc.totalMatched, 2);
+    assert.equal(metaTrunc.truncated, true);
+    assert.equal(parseCliArgs(["--max-sessions", "0"]).sessions, Number.POSITIVE_INFINITY);
+    assert.equal(parseCliArgs(["--days", "7"]).sessions, 5_000);
+
+    const allMeta = findTranscriptsWithMeta({ homeDir: tmp, env: {}, surface: "all", sessions: 0 });
+    const report = auditTranscriptFiles(allMeta.entries);
+    assert.equal(report.compressorHits, 1, "eager mcp_* compressed result must count toward compressorHits");
+    assert.equal(report.compactions.total, 2);
+    assert.equal(report.compactions.measured, 2);
+    assert.equal(report.compactions.lowSaving, 1);
+    assert.equal(report.compactions.premature, 1);
+    assert.equal(report.compactions.dormant, 1);
+    assert.equal(report.bySurface.get("app").modelSwitches, 1);
+    assert.equal(report.bySurface.get("app").editErrors, 1);
+
+    const text = formatReport(report, { totalMatched: 2, truncated: true });
+    assert.match(text, /truncated: showing 2 of 2/);
+    assert.match(text, /Compaction quality: measured=2\/2/);
+    assert.match(text, /low_saving\(>50%\)=1, premature\(<=300s\)=1, dormant\(>=24h\)=1/);
+    assert.match(text, /Surface breakdown: app\(1s, switches=1, edit_err=100\.0%/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

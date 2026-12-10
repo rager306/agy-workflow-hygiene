@@ -197,6 +197,14 @@ test("handlePostToolUse compresses call_mcp_tool below 10 KiB cliff and summariz
     assert.equal(typeof mcpOut.overwriteResult, "string");
     assert.ok(mcpOut.overwriteResult.length < mcpRaw.length);
 
+    // 1b. Eager mcp_* tool result (v2.10.0)
+    const eagerMcpOut = handlePostToolUse(
+      { toolCall: { name: "mcp_gemini-api_gemini_search_docs" }, result: mcpRaw },
+      { AGY_POSTTOOL_SPILL_DIR: path.join(tmpDir, "spills") },
+    );
+    assert.equal(typeof eagerMcpOut.overwriteResult, "string");
+    assert.ok(eagerMcpOut.overwriteResult.length < mcpRaw.length);
+
     // 2. Trusted Antigravity offload file under GEMINI_HOME
     const geminiHome = path.join(tmpDir, ".gemini");
     const stepDir = path.join(geminiHome, "antigravity-cli", "brain", "conv-1", ".system_generated", "steps", "42");
