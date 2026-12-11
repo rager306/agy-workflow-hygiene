@@ -35,6 +35,13 @@ import {
   VERIFY_CMD_RE,
   writeFileAtomic,
 } from "./host-compat.mjs";
+import {
+  evaluateSeamDecision,
+  hasGeminiApiKey,
+  resolveSeamDecisionEnabled,
+  resolveSeamMinTokens,
+  resolveSeamThreshold,
+} from "./seam-decision.mjs";
 
 export { isSubagentPayload, isSubagentTranscript, sanitizeConvId };
 
@@ -850,6 +857,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
   let reason;
   let requestFile = "";
   let delaySec = 0;
+  let seamCheck = false;
   if (explicitReq !== null) {
     commandText = explicitReq.command;
     reason = `agent-request(${explicitReq.reason || "explicit"})`;
@@ -857,30 +865,64 @@ export function handleStop(payload, env = process.env, opts = {}) {
   } else {
     const threshold = resolveThreshold(env);
     const activeTokens = metrics.active_tokens;
-    if (threshold <= 0 || activeTokens < threshold) return {};
-    const hardCeiling = resolveHardCeiling(env);
-    const configuredDelay = resolveCompactDelaySec(env);
-    delaySec = configuredDelay > 0 && (hardCeiling <= 0 || activeTokens < hardCeiling) ? configuredDelay : 0;
-    const prevDelaySec = Number(state.last_dispatch_delay_sec || 0);
-    const effectiveCooldown = Math.max(DISPATCH_COOLDOWN_SECONDS, prevDelaySec > 0 ? prevDelaySec + 15 : 0);
-    const isHardCeilingOverride = delaySec === 0 && prevDelaySec > 0 && hardCeiling > 0 && activeTokens >= hardCeiling;
-    if (
-      !isHardCeilingOverride &&
-      state.last_dispatch_checkpoint_step === metrics.last_checkpoint_step &&
-      state.last_dispatch_user_step === metrics.last_user_step &&
-      nowSec - Number(state.last_dispatch_ts || 0) < effectiveCooldown
-    ) {
-      logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`);
-      return {};
+    if (threshold <= 0) return {};
+    if (activeTokens < threshold) {
+      const customWin = parseTokenSpec(env.AGY_HERDR_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW);
+      const baseWindow = customWin && customWin > 0 ? customWin : DEFAULT_CONTEXT_WINDOW;
+      const seamMinTokens = resolveSeamDecisionEnabled(env)
+        ? resolveSeamMinTokens(env, threshold, parseTokenSpec, baseWindow)
+        : 0;
+      if (seamMinTokens <= 0 || activeTokens < seamMinTokens || !hasGeminiApiKey(env)) {
+        return {};
+      }
+      if (
+        state.last_dispatch_checkpoint_step === metrics.last_checkpoint_step &&
+        state.last_dispatch_user_step === metrics.last_user_step &&
+        nowSec - Number(state.last_dispatch_ts || 0) < DISPATCH_COOLDOWN_SECONDS
+      ) {
+        logLine(
+          stateDir,
+          "hook.log",
+          `stop conv=${convId.slice(0, 8)} skip duplicate seam-check (tokens=${activeTokens})`,
+        );
+        return {};
+      }
+      const instructions = resolveCompactInstructions(env);
+      commandText = instructions ? `/compact ${instructions}` : "/compact";
+      reason = `seam-candidate(${activeTokens}>=${seamMinTokens})`;
+      seamCheck = true;
+    } else {
+      const hardCeiling = resolveHardCeiling(env);
+      const configuredDelay = resolveCompactDelaySec(env);
+      delaySec = configuredDelay > 0 && (hardCeiling <= 0 || activeTokens < hardCeiling) ? configuredDelay : 0;
+      const prevDelaySec = Number(state.last_dispatch_delay_sec || 0);
+      const effectiveCooldown = Math.max(DISPATCH_COOLDOWN_SECONDS, prevDelaySec > 0 ? prevDelaySec + 15 : 0);
+      const isHardCeilingOverride =
+        delaySec === 0 && prevDelaySec > 0 && hardCeiling > 0 && activeTokens >= hardCeiling;
+      const isThresholdEscalation = state.last_dispatch_seam_only === true;
+      if (
+        !isHardCeilingOverride &&
+        !isThresholdEscalation &&
+        state.last_dispatch_checkpoint_step === metrics.last_checkpoint_step &&
+        state.last_dispatch_user_step === metrics.last_user_step &&
+        nowSec - Number(state.last_dispatch_ts || 0) < effectiveCooldown
+      ) {
+        logLine(
+          stateDir,
+          "hook.log",
+          `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`,
+        );
+        return {};
+      }
+      const instructions = resolveCompactInstructions(env);
+      commandText = instructions ? `/compact ${instructions}` : "/compact";
+      reason =
+        delaySec > 0
+          ? `threshold-delayed(${activeTokens}>=${threshold},delay=${delaySec}s)`
+          : hardCeiling > 0 && activeTokens >= hardCeiling && configuredDelay > 0
+            ? `hard-ceiling(${activeTokens}>=${hardCeiling})`
+            : `threshold(${activeTokens}>=${threshold})`;
     }
-    const instructions = resolveCompactInstructions(env);
-    commandText = instructions ? `/compact ${instructions}` : "/compact";
-    reason =
-      delaySec > 0
-        ? `threshold-delayed(${activeTokens}>=${threshold},delay=${delaySec}s)`
-        : hardCeiling > 0 && activeTokens >= hardCeiling && configuredDelay > 0
-          ? `hard-ceiling(${activeTokens}>=${hardCeiling})`
-          : `threshold(${activeTokens}>=${threshold})`;
   }
 
   const dispatchGen = (Number(state.last_dispatch_gen) || 0) + 1;
@@ -888,6 +930,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
   state.last_dispatch_user_step = metrics.last_user_step;
   state.last_dispatch_ts = nowSec;
   state.last_dispatch_delay_sec = delaySec;
+  state.last_dispatch_seam_only = seamCheck;
   state.last_dispatch_gen = dispatchGen;
   saveConvState(stateDir, convId, state);
 
@@ -912,6 +955,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
     "--reason",
     reason,
     ...(delaySec > 0 ? ["--delay-sec", String(delaySec)] : []),
+    ...(seamCheck ? ["--seam-check", "1"] : []),
     ...(requestFile ? ["--request-file", requestFile] : []),
   ];
 
@@ -947,12 +991,44 @@ function sleepMs(ms) {
 function parseDispatchArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
-    const key = argv[i];
-    if (key.startsWith("--") && i + 1 < argv.length) {
-      out[key.slice(2)] = argv[i + 1];
+    const token = argv[i];
+    if (!token.startsWith("--")) continue;
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 2) {
+      out[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      continue;
+    }
+    const key = token.slice(2);
+    if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+      out[key] = argv[i + 1];
       i += 1;
+    } else {
+      out[key] = "1";
     }
   }
+  return out;
+}
+
+function replaceDispatchFlag(argv, flagName, newValue) {
+  const out = [];
+  let replaced = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === flagName) {
+      out.push(flagName, newValue);
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) i += 1;
+      replaced = true;
+    } else if (token.startsWith(`${flagName}=`)) {
+      out.push(`${flagName}=${newValue}`);
+      replaced = true;
+    } else if (token.startsWith("--") && !token.includes("=") && i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+      out.push(token, argv[i + 1]);
+      i += 1;
+    } else {
+      out.push(token);
+    }
+  }
+  if (!replaced) out.push(flagName, newValue);
   return out;
 }
 
@@ -1111,6 +1187,66 @@ async function readStdinPayloadAsync() {
   return data && typeof data === "object" ? data : {};
 }
 
+export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
+  const args = parseDispatchArgs(argv);
+  if (args["seam-check"] !== "1") {
+    return handleDispatch(argv, env, opts);
+  }
+  const { stateDir } = resolveDataDirs(env);
+  const paneId = args.pane || "";
+  const convId = args.conv || "";
+  const tpath = args.transcript || "";
+  const expectedCkpt = Number(args["expected-ckpt"]);
+  const expectedUserStep = Number(args["expected-user-step"]);
+  const expectedGen = Number.parseInt(args["dispatch-gen"] || "0", 10) || 0;
+
+  const preState = loadConvState(stateDir, convId);
+  if (expectedGen > 0 && Number(preState.last_dispatch_gen || 0) !== expectedGen) {
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_superseded_pre_api`);
+    return 0;
+  }
+  const preMetrics = readTranscriptMetrics(tpath, preState.transcript_cursor ?? null);
+  if (preMetrics.last_checkpoint_step !== expectedCkpt || preMetrics.last_user_step !== expectedUserStep) {
+    logLine(stateDir, "dispatch.log", `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_turn_advanced_pre_api`);
+    return 0;
+  }
+
+  const seamRes = await evaluateSeamDecision(tpath, env, {
+    fetchFn: opts.fetchFn,
+    baseUrl: opts.baseUrl,
+    timeoutMs: opts.seamTimeoutMs,
+    threshold: resolveSeamThreshold(env),
+  });
+  if (!seamRes.ok) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_api_error=${seamRes.status} ms=${seamRes.latencyMs ?? 0}`,
+    );
+    return 0;
+  }
+  if (!seamRes.approved) {
+    logLine(
+      stateDir,
+      "dispatch.log",
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_hold p=${seamRes.prob} thresh=${seamRes.threshold} ms=${seamRes.latencyMs}`,
+    );
+    return 0;
+  }
+
+  const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold},ms=${seamRes.latencyMs})`;
+  logLine(
+    stateDir,
+    "dispatch.log",
+    `seam_approved conv=${convId.slice(0, 8)} pane=${paneId} p=${seamRes.prob} thresh=${seamRes.threshold} ms=${seamRes.latencyMs}`,
+  );
+  const nextArgv = replaceDispatchFlag(argv, "--reason", updatedReason);
+  if (typeof opts.onApprovedDispatch === "function") {
+    return opts.onApprovedDispatch(nextArgv, seamRes);
+  }
+  return handleDispatch(nextArgv, env, opts);
+}
+
 export async function runCli(modeArg, restArgs = []) {
   const mode = modeArg || process.argv[2];
   const rest = modeArg ? restArgs : process.argv.slice(3);
@@ -1118,7 +1254,7 @@ export async function runCli(modeArg, restArgs = []) {
   const stopWatchdog = mode === "dispatch" ? () => {} : installHookWatchdog(mode === "stop" ? 9_000 : 4_500);
   try {
     if (mode === "dispatch") {
-      return handleDispatch(rest, process.env);
+      return await handleDispatchAsync(rest, process.env);
     }
     if (mode !== "pre-invocation" && mode !== "stop") {
       process.stdout.write("{}\n");
@@ -1142,6 +1278,10 @@ export async function runCli(modeArg, restArgs = []) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(0);
+    throw err;
+  });
   runCli().then((code) => {
     process.exitCode = code;
   });

@@ -33,6 +33,8 @@ agy plugin install https://github.com/rager306/agy-workflow-hygiene
 | `AGY_HERDR_COMPACT_DELAY_SEC` | `0` | Optional cache-aware idle delay (seconds, e.g. `240`) before threshold `/compact` in Herdr; aborts if a new user turn arrives and is bypassed at `AGY_HERDR_HARD_CEILING`. |
 | `AGY_HERDR_HARD_CEILING` | `650K` | Context token ceiling above which `AGY_HERDR_COMPACT_DELAY_SEC` is bypassed for immediate Herdr `/compact`. |
 | `AGY_HERDR_COMPACT_INSTRUCTIONS` | `off` | Set to `on` (7-rule compact template) or custom single-line text to append compaction instructions to automatic Herdr `/compact`. |
+| `AGY_HERDR_SEAM_DECISION` | `off` | Opt-in: set to `on` / `1` / `true` (requires `GEMINI_API_KEY`) to evaluate clean milestone seams in the gray zone (`AGY_HERDR_SEAM_MIN_TOKENS`..threshold) inside the detached Herdr worker via `gemini-decision-1` (redacted tail, `0` output tokens, fail-open). |
+| `AGY_HERDR_SEAM_MIN_TOKENS` / `AGY_HERDR_SEAM_THRESHOLD` | `250K` / `0.85` | Gray-zone floor and minimum `noul` probability required for proactive milestone-seam `/compact` when `AGY_HERDR_SEAM_DECISION=on`. |
 | `AGY_HERDR_CONTEXT_WINDOW` | `1048576` | Overrides context window size used to clamp default thresholds and mid-turn limits. |
 | `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `512K` | Informs soft-boundary messages of a custom mid-turn compaction limit. |
 | `AGY_WORKFLOW_HYGIENE_SNAPSHOT` | `on` | `0`/`off` disables `SessionStart` snapshot; `force` emits snapshot even when `agy-fast` is enabled. |

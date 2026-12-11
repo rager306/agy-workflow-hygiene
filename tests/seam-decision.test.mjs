@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { handleDispatchAsync, handleStop } from "../scripts/herdr-compact-hook.mjs";
+import {
+  evaluateSeamDecision,
+  extractRecentSeamTail,
+  redactForDecision,
+  resolveSeamDecisionEnabled,
+  resolveSeamMinTokens,
+  resolveSeamThreshold,
+} from "../scripts/seam-decision.mjs";
+
+function makeTempEnv() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-seam-"));
+  const dataDir = path.join(tmp, "plugin_data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  return {
+    tmp,
+    env: {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "pane-42",
+      PLUGIN_DATA: dataDir,
+      AGY_HERDR_SEAM_DECISION: "on",
+      AGY_HERDR_SEAM_MIN_TOKENS: "250K",
+      AGY_HERDR_AUTO_COMPACT_THRESHOLD: "360K",
+      GEMINI_API_KEY: "dummy-gemini-key",
+    },
+  };
+}
+
+function writeTranscript(filePath, rows) {
+  fs.writeFileSync(filePath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+}
+
+test("seam-decision resolvers and secret redaction enforce safe opt-in defaults", () => {
+  assert.equal(resolveSeamDecisionEnabled({}), false);
+  assert.equal(resolveSeamDecisionEnabled({ AGY_HERDR_SEAM_DECISION: "off" }), false);
+  assert.equal(resolveSeamDecisionEnabled({ AGY_HERDR_SEAM_DECISION: "on" }), true);
+  assert.equal(resolveSeamThreshold({}), 0.85);
+  assert.equal(resolveSeamThreshold({ AGY_HERDR_SEAM_THRESHOLD: "0.9" }), 0.9);
+  assert.equal(resolveSeamThreshold({ AGY_HERDR_SEAM_THRESHOLD: "0.2" }), 0.85);
+  assert.equal(
+    resolveSeamMinTokens({}, 360_000, () => 250_000),
+    250_000,
+  );
+  assert.equal(
+    resolveSeamMinTokens({}, 200_000, () => 250_000),
+    0,
+    "Must disable when seamMin >= threshold",
+  );
+
+  const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+  const redacted = redactForDecision(`key=GEMINI_API_KEY=secretvalue123456 and ${fakeTok}`);
+  assert.equal(redacted.includes(fakeTok), false);
+  assert.equal(redacted.includes("secretvalue123456"), false);
+});
+
+test("handleStop spawns --seam-check worker only in 250K-360K gray zone when opted in with GEMINI_API_KEY", () => {
+  const { tmp, env } = makeTempEnv();
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    writeTranscript(tpath, [
+      { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Finish feature X</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 280_000, content: "Feature X finished and verified." },
+    ]);
+
+    const payload = {
+      conversationId: "conv-seam-1",
+      transcriptPath: tpath,
+      fullyIdle: true,
+      terminationReason: "NO_TOOL_CALL",
+      lastUserInput: "Finish feature X",
+    };
+
+    // Opt-in disabled -> no spawn at 280K
+    const spawnedOff = [];
+    handleStop(
+      payload,
+      { ...env, AGY_HERDR_SEAM_DECISION: "off" },
+      {
+        nowSec: 1000,
+        spawnDispatch: (a) => spawnedOff.push(a),
+      },
+    );
+    assert.equal(spawnedOff.length, 0);
+
+    // Missing GEMINI_API_KEY -> no spawn at 280K
+    const spawnedNoKey = [];
+    handleStop(
+      payload,
+      { ...env, GEMINI_API_KEY: "" },
+      {
+        nowSec: 1000,
+        spawnDispatch: (a) => spawnedNoKey.push(a),
+      },
+    );
+    assert.equal(spawnedNoKey.length, 0);
+
+    // Opted in + key present -> spawns detached dispatch with --seam-check 1
+    const spawned = [];
+    handleStop(payload, env, { nowSec: 1000, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+    const seamIdx = spawned[0].indexOf("--seam-check");
+    assert.ok(seamIdx > 0);
+    assert.equal(spawned[0][seamIdx + 1], "1");
+
+    // Cooldown prevents duplicate seam-check on same turn
+    handleStop(payload, env, { nowSec: 1030, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+
+    // Threshold escalation (>=360K on same turn within 120s) MUST NOT be blocked by prior gray-zone seam-check
+    writeTranscript(tpath, [
+      { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Finish feature X</USER_REQUEST>" },
+      { type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 370_000, content: "Context crossed threshold." },
+    ]);
+    handleStop(payload, env, { nowSec: 1040, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 2, "Threshold escalation must bypass prior seam-only cooldown");
+    assert.equal(spawned[1].includes("--seam-check"), false);
+
+    // read_file output containing error-like text must NOT become a fake [tool_error]
+    const readTp = path.join(tmp, "read-file-err.jsonl");
+    writeTranscript(readTp, [
+      { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>Inspect test fixture</USER_REQUEST>" },
+      {
+        type: "GENERIC",
+        step_index: 2,
+        status: "DONE",
+        content: "Showing lines 1-5 of 5\nCommand exited with code 1\nAssertionError",
+      },
+      { type: "PLANNER_RESPONSE", step_index: 3, content: "Reviewed fixture." },
+    ]);
+    const readTail = extractRecentSeamTail(readTp);
+    assert.equal(readTail.includes("[tool_error"), false, "read_file output must not trigger fake [tool_error]");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("handleDispatchAsync holds mid-debug seams, approves clean seams, and fails open on API errors", async () => {
+  const { tmp, env } = makeTempEnv();
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const fakeKey = ["AIza", "SyDummyKeyForSeamUnitTest1234567890"].join("");
+    writeTranscript(tpath, [
+      { type: "USER_INPUT", step_index: 1, content: `<USER_REQUEST>Ship v2 with ${fakeKey}</USER_REQUEST>` },
+      { type: "PLANNER_RESPONSE", step_index: 2, input_tokens: 290_000, content: "All tests passed and pushed." },
+    ]);
+
+    const tail = extractRecentSeamTail(tpath);
+    assert.equal(tail.includes(fakeKey), false, "extractRecentSeamTail must redact secrets");
+    assert.match(tail, /All tests passed and pushed/);
+
+    const payload = {
+      conversationId: "conv-seam-2",
+      transcriptPath: tpath,
+      fullyIdle: true,
+      terminationReason: "NO_TOOL_CALL",
+      lastUserInput: "Ship v2",
+    };
+
+    const spawned = [];
+    handleStop(payload, env, { nowSec: 2000, spawnDispatch: (a) => spawned.push(a) });
+    assert.equal(spawned.length, 1);
+    const dispatchArgs = spawned[0].slice(2);
+
+    // 1. Hold on low probability (mid-debug p=0.12)
+    let approvedCalls = 0;
+    await handleDispatchAsync(dispatchArgs, env, {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ answers: { clean_seam: { type: "noul", noul: 0.12, confidence: 0.88 } } }),
+      }),
+      onApprovedDispatch: () => {
+        approvedCalls += 1;
+        return 0;
+      },
+    });
+    assert.equal(approvedCalls, 0);
+
+    // 2. Fail open on HTTP 500
+    await handleDispatchAsync(dispatchArgs, env, {
+      fetchFn: async () => ({ ok: false, status: 500, text: async () => "boom" }),
+      onApprovedDispatch: () => {
+        approvedCalls += 1;
+        return 0;
+      },
+    });
+    assert.equal(approvedCalls, 0);
+
+    // 3. Approve on clean milestone (p=0.94 >= 0.85) and rewrite --reason
+    let approvedArgs = null;
+    await handleDispatchAsync(dispatchArgs, env, {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            answers: { clean_seam: { type: "noul", noul: 0.94, confidence: 0.94 } },
+            usage: { total_input_tokens: 550 },
+          }),
+      }),
+      onApprovedDispatch: (nextArgv) => {
+        approvedCalls += 1;
+        approvedArgs = nextArgv;
+        return 0;
+      },
+    });
+    assert.equal(approvedCalls, 1);
+    const rIdx = approvedArgs.indexOf("--reason");
+    assert.match(approvedArgs[rIdx + 1], /^seam-decision\(p=0\.94,>=0\.85/);
+
+    // 4. Direct evaluateSeamDecision check with prompt block
+    const blocked = await evaluateSeamDecision(tpath, env, {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ prompt_feedback: { block_reason: "SAFETY" }, answers: {} }),
+      }),
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.approved, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

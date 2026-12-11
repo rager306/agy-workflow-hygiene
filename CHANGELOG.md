@@ -2,6 +2,11 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.11.0] - 2026-12-11
+
+### Added
+- **Opt-in `gemini-decision-1` gray-zone milestone-seam detector (`scripts/seam-decision.mjs`, `scripts/herdr-compact-hook.mjs`):** When explicitly enabled via `AGY_HERDR_SEAM_DECISION=on` and `GEMINI_API_KEY` is present, Herdr `Stop` spawns the detached `dispatch` worker with `--seam-check 1` inside the gray zone (`AGY_HERDR_SEAM_MIN_TOKENS` default `250K` up to `AGY_HERDR_AUTO_COMPACT_THRESHOLD` default `360K`). The detached worker redacts the recent transcript tail, queries `POST /v1beta/decisions` (`gemini-decision-1`, `0` output tokens, `4s` timeout) for `clean_seam`, holds compaction mid-debug (`p < AGY_HERDR_SEAM_THRESHOLD`, default `0.85`), and compacts proactively on clean milestone seams before `>400K` KV-cache eviction. Always fails open to the normal `360K` threshold on error, timeout, or missing key.
+
 ## [2.10.0] - 2026-12-10
 
 ### Added
