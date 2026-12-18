@@ -20,6 +20,9 @@ function makeTempEnv() {
   return {
     tmp,
     env: {
+      HOME: tmp,
+      GEMINI_HOME: path.join(tmp, ".gemini"),
+      PI_CODING_AGENT_DIR: path.join(tmp, ".omp", "agent"),
       HERDR_ENV: "1",
       HERDR_PANE_ID: "pane-42",
       PLUGIN_DATA: dataDir,
@@ -36,26 +39,39 @@ function writeTranscript(filePath, rows) {
 }
 
 test("seam-decision resolvers and secret redaction enforce safe opt-in defaults", () => {
-  assert.equal(resolveSeamDecisionEnabled({}), false);
-  assert.equal(resolveSeamDecisionEnabled({ AGY_HERDR_SEAM_DECISION: "off" }), false);
-  assert.equal(resolveSeamDecisionEnabled({ AGY_HERDR_SEAM_DECISION: "on" }), true);
-  assert.equal(resolveSeamThreshold({}), 0.85);
-  assert.equal(resolveSeamThreshold({ AGY_HERDR_SEAM_THRESHOLD: "0.9" }), 0.9);
-  assert.equal(resolveSeamThreshold({ AGY_HERDR_SEAM_THRESHOLD: "0.2" }), 0.85);
-  assert.equal(
-    resolveSeamMinTokens({}, 360_000, () => 250_000),
-    250_000,
-  );
-  assert.equal(
-    resolveSeamMinTokens({}, 200_000, () => 250_000),
-    0,
-    "Must disable when seamMin >= threshold",
-  );
+  const isoHome = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-seam-iso-"));
+  const isoEnv = {
+    HOME: isoHome,
+    GEMINI_HOME: path.join(isoHome, ".gemini"),
+    PI_CODING_AGENT_DIR: path.join(isoHome, ".omp", "agent"),
+  };
+  try {
+    assert.equal(resolveSeamDecisionEnabled(isoEnv, { homeDir: isoHome }), false);
+    assert.equal(
+      resolveSeamDecisionEnabled({ ...isoEnv, AGY_HERDR_SEAM_DECISION: "off" }, { homeDir: isoHome }),
+      false,
+    );
+    assert.equal(resolveSeamDecisionEnabled({ ...isoEnv, AGY_HERDR_SEAM_DECISION: "on" }, { homeDir: isoHome }), true);
+    assert.equal(resolveSeamThreshold(isoEnv, { homeDir: isoHome }), 0.85);
+    assert.equal(resolveSeamThreshold({ ...isoEnv, AGY_HERDR_SEAM_THRESHOLD: "0.9" }, { homeDir: isoHome }), 0.9);
+    assert.equal(resolveSeamThreshold({ ...isoEnv, AGY_HERDR_SEAM_THRESHOLD: "0.2" }, { homeDir: isoHome }), 0.85);
+    assert.equal(
+      resolveSeamMinTokens(isoEnv, 360_000, () => 250_000, 1_048_576, { homeDir: isoHome }),
+      250_000,
+    );
+    assert.equal(
+      resolveSeamMinTokens(isoEnv, 200_000, () => 250_000, 1_048_576, { homeDir: isoHome }),
+      0,
+      "Must disable when seamMin >= threshold",
+    );
 
-  const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
-  const redacted = redactForDecision(`key=GEMINI_API_KEY=secretvalue123456 and ${fakeTok}`);
-  assert.equal(redacted.includes(fakeTok), false);
-  assert.equal(redacted.includes("secretvalue123456"), false);
+    const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    const redacted = redactForDecision(`key=GEMINI_API_KEY=secretvalue123456 and ${fakeTok}`);
+    assert.equal(redacted.includes(fakeTok), false);
+    assert.equal(redacted.includes("secretvalue123456"), false);
+  } finally {
+    fs.rmSync(isoHome, { recursive: true, force: true });
+  }
 });
 
 test("handleStop spawns --seam-check worker only in 250K-360K gray zone when opted in with GEMINI_API_KEY", () => {

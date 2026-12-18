@@ -2,6 +2,12 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.13.0] - 2026-12-18
+
+### Added
+- **Optional `apiKeyEnvFile` fallback in shared `decision.json` (`scripts/host-compat.mjs`, `skills/agy-doctor/scripts/doctor.mjs`):** `loadSharedDecisionConfig()` now supports an optional non-secret `"apiKeyEnvFile"` path (absolute or `~/...`, never relative, `<= 64 KiB`, safe no-eval `.env`/`export KEY=...` parser) as a fallback when `process.env[apiKeyEnv]` is unset — allowing `gemini-decision-2` hooks inside long-lived Herdr daemons, IDE hosts, or non-login launchers to resolve `GEMINI_API_KEY` without storing literal keys in `decision.json`. Explicit process env vars always take precedence.
+- **`/agy-doctor` `apiKeyEnvFile` audits (`skills/agy-doctor/scripts/doctor.mjs`):** Added `decision-config-envfile-invalid`, `decision-config-envfile-missing`, and Unix `decision-config-envfile-perms` (warns when permissions exceed `0600`) checks alongside `decision-config-missing-env`.
+
 ## [2.12.1] - 2026-12-18
 
 ### Fixed

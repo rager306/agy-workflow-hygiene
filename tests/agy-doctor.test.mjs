@@ -460,6 +460,104 @@ test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decisio
         true,
       );
     }
+
+    // v2.13.0: apiKeyEnvFile (0600) clears decision-config-missing-env when env var is unset; invalid/missing/0644 warn
+    const secDir = path.join(tmp, ".config", "env");
+    fs.mkdirSync(secDir, { recursive: true });
+    const secFile = path.join(secDir, "secrets.env");
+    fs.writeFileSync(secFile, 'export GEMINI_API_KEY="doc-file-key"\n', { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({
+        enabled: true,
+        model: "gemini-decision-2",
+        apiKeyEnv: "GEMINI_API_KEY",
+        apiKeyEnvFile: "~/.config/env/secrets.env",
+      }),
+      "utf8",
+    );
+    const okEnvFileRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    const okEnvCodes = new Set(okEnvFileRep.findings.map((f) => f.code));
+    assert.equal(okEnvCodes.has("decision-config-missing-env"), false);
+    assert.equal(okEnvCodes.has("decision-config-envfile-invalid"), false);
+    assert.equal(okEnvCodes.has("decision-config-envfile-missing"), false);
+    assert.equal(okEnvCodes.has("decision-config-envfile-perms"), false);
+
+    if (process.platform !== "win32") {
+      fs.chmodSync(secFile, 0o644);
+      const permRep = runDoctor({
+        env: { GEMINI_HOME: geminiHome, HOME: tmp },
+        homeDir: tmp,
+        adminSettingsPath: path.join(tmp, "missing-admin.json"),
+        cliLogPath: path.join(tmp, "missing-cli.log"),
+      });
+      assert.equal(
+        permRep.findings.some((f) => f.code === "decision-config-envfile-perms"),
+        true,
+      );
+    }
+
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({ enabled: true, apiKeyEnvFile: "./relative.env" }),
+      "utf8",
+    );
+    const invalidEnvFileRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    assert.equal(
+      invalidEnvFileRep.findings.some((f) => f.code === "decision-config-envfile-invalid"),
+      true,
+    );
+
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({ enabled: true, apiKeyEnvFile: "~/.config/env/does-not-exist.env" }),
+      "utf8",
+    );
+    const missingEnvFileRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    assert.equal(
+      missingEnvFileRep.findings.some((f) => f.code === "decision-config-envfile-missing"),
+      true,
+    );
+
+    // Oversized (>64 KiB) apiKeyEnvFile surfaces decision-config-envfile-missing and unreadable note
+    const bigFile = path.join(secDir, "oversized.env");
+    fs.writeFileSync(bigFile, `${"#".repeat(70_000)}\nGEMINI_API_KEY=ignored\n`, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({ enabled: true, apiKeyEnvFile: "~/.config/env/oversized.env" }),
+      "utf8",
+    );
+    const bigEnvFileRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    assert.equal(
+      bigEnvFileRep.findings.some((f) => f.code === "decision-config-envfile-missing"),
+      true,
+    );
+    assert.equal(
+      bigEnvFileRep.findings.some(
+        (f) => f.code === "decision-config-missing-env" && /could not be read/.test(f.message),
+      ),
+      true,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

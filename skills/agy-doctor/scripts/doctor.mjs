@@ -799,13 +799,58 @@ export function runDoctor(opts = {}) {
       target: decisionCfg.sourcePath || path.join(configDir, "decision.json"),
       message: `decision.json contains a literal "apiKey" field (ignored for safety); remove it and reference an env variable via "apiKeyEnv" (default "GEMINI_API_KEY").`,
     });
-  } else if (decisionCfg.sourcePath && decisionAnyEnabled && !decisionCfg.hasApiKey) {
-    findings.push({
-      severity: "INFO",
-      code: "decision-config-missing-env",
-      target: decisionCfg.sourcePath,
-      message: `decision.json enables ${decisionCfg.model}, but env var "${decisionCfg.apiKeyEnv}" is unset in this process (detached CLI/Herdr hooks will fail open until exported in the launcher environment).`,
-    });
+  } else {
+    if (decisionCfg.rawApiKeyEnvFile) {
+      if (!decisionCfg.apiKeyEnvFile) {
+        findings.push({
+          severity: "WARN",
+          code: "decision-config-envfile-invalid",
+          target: decisionCfg.sourcePath || path.join(configDir, "decision.json"),
+          message: `decision.json "apiKeyEnvFile" must be an absolute or ~/... path (relative paths are ignored for safety).`,
+        });
+      } else {
+        let envFileStat = null;
+        try {
+          envFileStat = fs.statSync(decisionCfg.apiKeyEnvFile);
+        } catch {
+          envFileStat = null;
+        }
+        if (
+          !envFileStat?.isFile() ||
+          envFileStat.size > 64 * 1024 ||
+          decisionCfg.apiKeyEnvFileStatus === "unreadable"
+        ) {
+          findings.push({
+            severity: "WARN",
+            code: "decision-config-envfile-missing",
+            target: decisionCfg.apiKeyEnvFile,
+            message: `decision.json "apiKeyEnvFile" does not point to a readable regular file (<= 64 KiB): ${decisionCfg.apiKeyEnvFile}.`,
+          });
+        } else if (platform !== "win32" && (envFileStat.mode & 0o077) !== 0) {
+          const octal = `0${(envFileStat.mode & 0o777).toString(8)}`;
+          findings.push({
+            severity: "WARN",
+            code: "decision-config-envfile-perms",
+            target: decisionCfg.apiKeyEnvFile,
+            message: `decision.json "apiKeyEnvFile" has group/world permissions (${octal}); tighten to 0600 (chmod 600).`,
+          });
+        }
+      }
+    }
+    if (decisionCfg.sourcePath && decisionAnyEnabled && !decisionCfg.hasApiKey) {
+      const envFileNote =
+        decisionCfg.apiKeyEnvFileStatus === "not_found_in_file"
+          ? ` and "${decisionCfg.apiKeyEnv}" was not found in apiKeyEnvFile`
+          : decisionCfg.apiKeyEnvFileStatus === "unreadable"
+            ? ` and apiKeyEnvFile could not be read`
+            : "";
+      findings.push({
+        severity: "INFO",
+        code: "decision-config-missing-env",
+        target: decisionCfg.sourcePath,
+        message: `decision.json enables ${decisionCfg.model}, but env var "${decisionCfg.apiKeyEnv}" is unset in this process${envFileNote} (export it in the launcher environment or set "apiKeyEnvFile": "~/.config/env/secrets.env" in decision.json).`,
+      });
+    }
   }
 
   let usageSummary = null;
