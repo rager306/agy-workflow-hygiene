@@ -223,6 +223,56 @@ test("handleDispatchAsync holds mid-debug seams, approves clean seams, and fails
     });
     assert.equal(blocked.ok, false);
     assert.equal(blocked.approved, false);
+
+    // 5. v2.12.0 3-question gemini-decision-2 batch: debugging_error vetoes approval even if clean_seam >= threshold
+    let capturedBody = null;
+    const vetoed = await evaluateSeamDecision(tpath, env, {
+      fetchFn: async (_url, init) => {
+        capturedBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: {
+                clean_seam: { type: "noul", noul: 0.9, confidence: 0.9 },
+                compaction_urgency: { type: "score", score: 0.8, confidence: 0.72 },
+                active_phase: {
+                  type: "choice",
+                  choice: "debugging_error",
+                  probabilities: { debugging_error: 0.85 },
+                  confidence: 0.85,
+                },
+              },
+              usage: { total_input_tokens: 720 },
+            }),
+        };
+      },
+    });
+    assert.equal(capturedBody.model, "gemini-decision-2");
+    assert.ok(capturedBody.questions.active_phase?.criteria?.debugging_error);
+    assert.equal(capturedBody.questions.compaction_urgency?.type, "score");
+    assert.equal(vetoed.ok, true);
+    assert.equal(vetoed.approved, false);
+    assert.equal(vetoed.status, "hold_debugging");
+    assert.equal(vetoed.activePhase, "debugging_error");
+
+    // 6. Shared ~/.gemini/config/decision.json enables seamDecision without AGY_HERDR_SEAM_DECISION env
+    const geminiHome = path.join(tmp, ".gemini");
+    fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiHome, "config", "decision.json"),
+      JSON.stringify({
+        enabled: true,
+        model: "gemini-decision-2",
+        apiKeyEnv: "CUSTOM_SEAM_KEY",
+        seamDecision: { enabled: true, threshold: 0.88, minTokens: "260K" },
+      }),
+      "utf8",
+    );
+    const cfgEnv = { GEMINI_HOME: geminiHome, HOME: tmp, CUSTOM_SEAM_KEY: "dummy-seam-key" };
+    assert.equal(resolveSeamDecisionEnabled(cfgEnv, { homeDir: tmp }), true);
+    assert.equal(resolveSeamThreshold(cfgEnv, { homeDir: tmp }), 0.88);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

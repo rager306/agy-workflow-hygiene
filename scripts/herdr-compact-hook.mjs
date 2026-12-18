@@ -1226,19 +1226,21 @@ export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
     return 0;
   }
   if (!seamRes.approved) {
+    const phaseNote = seamRes.activePhase ? ` phase=${seamRes.activePhase}` : "";
     logLine(
       stateDir,
       "dispatch.log",
-      `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_hold p=${seamRes.prob} thresh=${seamRes.threshold} ms=${seamRes.latencyMs}`,
+      `abort conv=${convId.slice(0, 8)} pane=${paneId} seam_hold p=${seamRes.prob} thresh=${seamRes.threshold}${phaseNote} ms=${seamRes.latencyMs}`,
     );
     return 0;
   }
 
-  const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold},ms=${seamRes.latencyMs})`;
+  const phaseTag = seamRes.activePhase ? `,phase=${seamRes.activePhase}` : "";
+  const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold}${phaseTag},ms=${seamRes.latencyMs})`;
   logLine(
     stateDir,
     "dispatch.log",
-    `seam_approved conv=${convId.slice(0, 8)} pane=${paneId} p=${seamRes.prob} thresh=${seamRes.threshold} ms=${seamRes.latencyMs}`,
+    `seam_approved conv=${convId.slice(0, 8)} pane=${paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
   );
   const nextArgv = replaceDispatchFlag(argv, "--reason", updatedReason);
   if (typeof opts.onApprovedDispatch === "function") {

@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   installHookWatchdog,
+  loadSharedDecisionConfig,
   readBoundedStdinAsync,
   readPluginVersion,
   resolveDataDirs,
@@ -26,12 +27,16 @@ import {
   stripBom,
   writeFileAtomic,
 } from "./host-compat.mjs";
+import { DEFAULT_DECISIONS_URL, DEFAULT_SEAM_MODEL, redactForDecision } from "./seam-decision.mjs";
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 // Keep default strictly below Antigravity's 10,240-byte offload cliff so inline
 // results AND offloaded `steps/*/output.txt` previews get compressed cleanly.
 export const DEFAULT_MAX_CHARS = 6_000;
+export const DEFAULT_DECISION_FILTER_MIN_CHARS = 12_288;
+export const DEFAULT_DECISION_FILTER_TIMEOUT_MS = 2_500;
+export const DEFAULT_DECISION_FILTER_THRESHOLD = 0.65;
 export const DEFAULT_HEAD_LINES = 35;
 export const DEFAULT_TAIL_LINES = 25;
 export const DEFAULT_MAX_DIAGNOSTIC_LINES = 25;
@@ -408,6 +413,26 @@ export function compressToolResult(rawText, opts = {}) {
       if (keptDiag.length > 0) {
         parts.push(`[Key diagnostic lines (${keptDiag.length})]\n${keptDiag.join("\n")}`);
       }
+      if (Array.isArray(opts.decisionBlocks) && opts.decisionBlocks.length > 0) {
+        const blockBudget = Math.max(0, hardCap - headChars - tailChars - diagChars - 180);
+        const fittedBlocks = [];
+        let blockChars = 0;
+        for (const blk of opts.decisionBlocks) {
+          const textBlk = String(blk || "");
+          if (!textBlk) continue;
+          if (blockChars + textBlk.length + 5 > blockBudget) {
+            if (fittedBlocks.length === 0 && blockBudget >= 140) {
+              fittedBlocks.push(`${textBlk.slice(0, blockBudget - 4)}...`);
+            }
+            break;
+          }
+          fittedBlocks.push(textBlk);
+          blockChars += textBlk.length + 5;
+        }
+        if (fittedBlocks.length > 0) {
+          parts.push(`[Key middle blocks (Decision 2, ${fittedBlocks.length})]\n${fittedBlocks.join("\n---\n")}`);
+        }
+      }
     }
     if (keptTail.length > 0) {
       const tailFence = activeFenceAt(lines, omittedEnd);
@@ -549,11 +574,197 @@ async function readStdinPayloadAsync() {
   }
 }
 
+export function resolvePostToolDecisionEnabled(env = process.env, opts = {}) {
+  const raw = String(env?.AGY_POSTTOOL_DECISION_FILTER ?? "")
+    .trim()
+    .toLowerCase();
+  if (raw) {
+    if (["1", "true", "yes", "on"].includes(raw)) return true;
+    if (["0", "false", "no", "off"].includes(raw)) return false;
+  }
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  return shared.postToolFilter?.enabled === true;
+}
+
+/**
+ * Opt-in `gemini-decision-2` middle-block survival filter for >12 KiB log outputs.
+ * Splits the omitted middle region into up to 20 redacted blocks and scores them in
+ * one zero-output-token prefill pass to preserve high-signal middle context and cut
+ * `spill_rereads`. Always fails open (`[]`) on error, timeout, or missing key.
+ */
+export async function selectHighSalienceMiddleBlocks(sourceText, env = process.env, opts = {}) {
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  const apiKey = Object.hasOwn(opts, "apiKey") ? String(opts.apiKey ?? "").trim() : shared.apiKey;
+  const fetchFn = opts.fetchFn ?? globalThis.fetch;
+  if (!apiKey || typeof fetchFn !== "function") return [];
+
+  const lines = String(sourceText ?? "").split(/\r?\n/);
+  const headSkip = Math.min(opts.headLines ?? DEFAULT_HEAD_LINES, lines.length);
+  const tailSkip = Math.min(opts.tailLines ?? DEFAULT_TAIL_LINES, Math.max(0, lines.length - headSkip));
+  const midStart = headSkip;
+  const midEnd = Math.max(midStart, lines.length - tailSkip);
+  const midCount = midEnd - midStart;
+  if (midCount < 16) return [];
+
+  const maxBlocks = 20;
+  const blockSize = Math.max(8, Math.ceil(midCount / maxBlocks));
+  const blocks = [];
+  for (let i = midStart; i < midEnd && blocks.length < maxBlocks; i += blockSize) {
+    const end = Math.min(midEnd, i + blockSize);
+    const sliceText = lines.slice(i, end).join("\n");
+    const digest = redactForDecision(sliceText).replace(/\s+/g, " ").trim().slice(0, 320);
+    if (!digest) continue;
+    blocks.push({
+      id: `b${blocks.length + 1}`,
+      startLine: i + 1,
+      endLine: end,
+      raw: sliceText,
+      digest,
+    });
+  }
+  if (blocks.length === 0) return [];
+
+  const toolName = String(opts.toolName || "run_command");
+  const cmdHint = opts.cmdHint ? ` (${redactForDecision(String(opts.cmdHint)).slice(0, 80)})` : "";
+  const input = [
+    `Tool output middle blocks from ${toolName}${cmdHint}:`,
+    ...blocks.map((b) => `[${b.id} L${b.startLine}-L${b.endLine}] ${b.digest}`),
+  ].join("\n");
+
+  const questions = {};
+  for (const b of blocks) {
+    questions[`keep_${b.id}`] = {
+      type: "noul",
+      instructions: `Does middle block ${b.id} (L${b.startLine}-L${b.endLine}) contain critical non-redundant details, warnings, test assertions, schema definitions, or actionable findings that an engineer would need to re-read the spill file for if omitted?`,
+      criteria: {
+        true_description:
+          "Contains unique errors, warnings, concrete failures, key metrics, or actionable diagnostics.",
+        false_description: "Repetitive progress lines, passing test chatter, or boilerplate safe to omit.",
+      },
+    };
+  }
+
+  const model =
+    String(opts.model || "").trim() ||
+    String(env?.AGY_POSTTOOL_DECISION_MODEL || "").trim() ||
+    shared.model ||
+    DEFAULT_SEAM_MODEL;
+  const baseUrl = String(opts.baseUrl ?? DEFAULT_DECISIONS_URL).trim() || DEFAULT_DECISIONS_URL;
+  const timeoutMs = Number.isFinite(opts.timeoutMs)
+    ? Math.max(300, opts.timeoutMs)
+    : DEFAULT_DECISION_FILTER_TIMEOUT_MS;
+  const threshold = Number.isFinite(opts.threshold) ? opts.threshold : DEFAULT_DECISION_FILTER_THRESHOLD;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  try {
+    const res = await fetchFn(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({ model, input, questions }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const parsed = JSON.parse(await res.text());
+    if (parsed?.prompt_feedback?.block_reason || !parsed?.answers) return [];
+
+    const scored = [];
+    for (const b of blocks) {
+      const p = parsed.answers[`keep_${b.id}`]?.noul;
+      if (typeof p === "number" && Number.isFinite(p) && p >= threshold) {
+        scored.push({ block: b, p });
+      }
+    }
+    scored.sort((a, b) => b.p - a.p || a.block.startLine - b.block.startLine);
+
+    const out = [];
+    let usedChars = 0;
+    const maxBudget = Math.max(600, Math.floor((opts.maxChars ?? DEFAULT_MAX_CHARS) * 0.25));
+    for (const { block, p } of scored.slice(0, 3)) {
+      const clipped = block.raw.length > 420 ? `${block.raw.slice(0, 417)}...` : block.raw;
+      const entry = `L${block.startLine}-L${block.endLine} (p=${p.toFixed(2)}):\n${closeOpenCodeFence(clipped)}`;
+      if (usedChars + entry.length > maxBudget && out.length > 0) break;
+      out.push(entry);
+      usedChars += entry.length;
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function handlePostToolUseAsync(payload, env = process.env, opts = {}) {
+  try {
+    if (!parseBoolEnv(env.AGY_POSTTOOL_COMPRESS, true)) return {};
+    const toolName = String(payload?.toolCall?.name || "").trim();
+    if (toolName && !isCompressibleTool(toolName)) return {};
+
+    const inlineResult = extractResultString(payload);
+    if (!inlineResult) return {};
+
+    const maxChars = parseIntClamped(env.AGY_POSTTOOL_MAX_CHARS, DEFAULT_MAX_CHARS, 2_000, 100_000);
+    const offload = readTrustedAntigravityOffload(inlineResult, env, opts, payload);
+    const sourceText = offload ? offload.rawText : inlineResult;
+    if (sourceText.length <= maxChars) return {};
+
+    const headLines = parseIntClamped(env.AGY_POSTTOOL_HEAD_LINES, DEFAULT_HEAD_LINES, 5, 200);
+    const tailLines = parseIntClamped(env.AGY_POSTTOOL_TAIL_LINES, DEFAULT_TAIL_LINES, 5, 200);
+    const maxSpills = parseIntClamped(env.AGY_POSTTOOL_MAX_SPILLS, DEFAULT_MAX_SPILLS, 5, 200);
+
+    let spillPath = offload ? offload.spillPath : "";
+    if (!spillPath) {
+      const spillDir =
+        opts.spillDir ||
+        String(env.AGY_POSTTOOL_SPILL_DIR || "").trim() ||
+        path.join(resolveDataDirs(env).baseDir, "spills");
+      spillPath = persistSpill(spillDir, sourceText, payload, maxSpills);
+    }
+
+    let decisionBlocks = [];
+    const minDecisionChars = parseIntClamped(
+      env.AGY_POSTTOOL_DECISION_MIN_CHARS,
+      DEFAULT_DECISION_FILTER_MIN_CHARS,
+      4_000,
+      200_000,
+    );
+    if (
+      sourceText.length >= minDecisionChars &&
+      classifyOutputKind(sourceText) === "log" &&
+      resolvePostToolDecisionEnabled(env, opts)
+    ) {
+      decisionBlocks = await selectHighSalienceMiddleBlocks(sourceText, env, {
+        ...opts,
+        maxChars,
+        headLines,
+        tailLines,
+        toolName,
+        cmdHint: payload?.toolCall?.args?.CommandLine || "",
+      });
+    }
+
+    const compressed = compressToolResult(sourceText, {
+      maxChars,
+      headLines,
+      tailLines,
+      spillPath,
+      decisionBlocks,
+    });
+    if (!compressed) return {};
+    return { overwriteResult: compressed };
+  } catch {
+    return {};
+  }
+}
+
 export async function runCli() {
   const stopWatchdog = installHookWatchdog(4_500, "{}");
   try {
     const payload = await readStdinPayloadAsync();
-    const out = handlePostToolUse(payload, process.env);
+    const out = await handlePostToolUseAsync(payload, process.env);
     process.stdout.write(JSON.stringify(out));
   } catch {
     process.stdout.write("{}");

@@ -26,7 +26,7 @@ import {
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
-const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator"]);
+const BUILTIN_SUBAGENTS = new Set(["self", "research", "image-generator", "browser"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const SPILL_OUTPUT_PATH_RE = /[/\\]\.system_generated[/\\]steps[/\\]\d+[/\\]output\.txt$/i;
 const TASK_LOG_PATH_RE = /[/\\]\.system_generated[/\\]tasks[/\\][^/\\]+\.log$/i;
@@ -331,6 +331,70 @@ export function scanSkillInventory(opts = {}) {
 
 export function findDuplicateSkills(opts = {}) {
   return scanSkillInventory({ ...opts, includeBuiltin: false }).duplicates;
+}
+
+export function scanGuardrailsAudit(opts = {}) {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const geminiHome = resolveGeminiHome({ env, homeDir });
+  const days = typeof opts.days === "number" && Number.isFinite(opts.days) && opts.days > 0 ? opts.days : 0;
+  const cutoffMs = days > 0 ? Date.now() - days * 86_400_000 : 0;
+
+  const surfaces = [
+    ["cli", path.join(geminiHome, "antigravity-cli", "plugin_data", "agy-guardrails")],
+    ["app", path.join(geminiHome, "antigravity", "plugin_data", "agy-guardrails")],
+    ["ide", path.join(geminiHome, "antigravity-ide", "plugin_data", "agy-guardrails")],
+  ];
+
+  let totalEvents = 0;
+  const byDecision = {};
+  const byWouldDecision = {};
+  const byRule = {};
+  const activeSurfaces = {};
+
+  for (const [surf, dir] of surfaces) {
+    const lastSeen = readJsonFileSafe(path.join(dir, "last-seen.json"));
+    if (lastSeen && typeof lastSeen === "object") {
+      activeSurfaces[surf] = {
+        mode: lastSeen.mode || "unknown",
+        version: lastSeen.v || "unknown",
+        ts: lastSeen.ts || "",
+      };
+    }
+    const auditPath = path.join(dir, "audit.jsonl");
+    if (!fs.existsSync(auditPath)) continue;
+    let raw = "";
+    try {
+      raw = stripBom(fs.readFileSync(auditPath, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!ev || typeof ev !== "object") continue;
+      if (cutoffMs > 0) {
+        const t = Date.parse(String(ev.ts || ""));
+        if (!Number.isFinite(t) || t < cutoffMs) continue;
+      }
+      totalEvents += 1;
+      const dec = String(ev.decision || "unknown");
+      const would = String(ev.wouldDecision || dec);
+      const rule = String(ev.ruleId || "unknown");
+      byDecision[dec] = (byDecision[dec] || 0) + 1;
+      byWouldDecision[would] = (byWouldDecision[would] || 0) + 1;
+      byRule[rule] = (byRule[rule] || 0) + 1;
+    }
+  }
+
+  if (totalEvents === 0 && Object.keys(activeSurfaces).length === 0) return null;
+  return { totalEvents, activeSurfaces, byDecision, byWouldDecision, byRule };
 }
 
 export function scanMcpConfig(opts = {}) {
@@ -1407,6 +1471,22 @@ export function formatReport(r, opts = {}) {
       );
     }
   }
+  if (opts.guardrailsTelemetry) {
+    const gt = opts.guardrailsTelemetry;
+    const surfs = Object.entries(gt.activeSurfaces || {})
+      .map(([s, info]) => `${s}:${info.mode}@${info.version}`)
+      .join(", ");
+    const topRules = Object.entries(gt.byRule || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
+    lines.push(
+      `- Guardrails telemetry (agy-guardrails): events=${gt.totalEvents}` +
+        `${surfs ? ` | active=[${surfs}]` : ""}` +
+        `${topRules ? ` | rules=[${topRules}]` : ""}`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -1503,16 +1583,27 @@ if (isMain) {
       const report = auditTranscriptFiles(transcripts);
       const skillInventory = opts.checkSkills ? scanSkillInventory({ env: process.env }) : null;
       const mcpConfig = opts.checkMcp ? scanMcpConfig({ env: process.env }) : null;
+      const guardrailsTelemetry = scanGuardrailsAudit({ env: process.env, days: opts.days });
       if (opts.json) {
         process.stdout.write(
           `${JSON.stringify(
-            toJsonSafe({ pluginVersion: PLUGIN_VERSION, totalMatched, truncated, report, skillInventory, mcpConfig }),
+            toJsonSafe({
+              pluginVersion: PLUGIN_VERSION,
+              totalMatched,
+              truncated,
+              report,
+              skillInventory,
+              mcpConfig,
+              guardrailsTelemetry,
+            }),
             null,
             2,
           )}\n`,
         );
       } else {
-        process.stdout.write(`${formatReport(report, { skillInventory, mcpConfig, totalMatched, truncated })}\n`);
+        process.stdout.write(
+          `${formatReport(report, { skillInventory, mcpConfig, guardrailsTelemetry, totalMatched, truncated })}\n`,
+        );
       }
     }
   }

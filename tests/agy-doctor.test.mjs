@@ -11,6 +11,11 @@ import {
 import { isPluginInstalled, resolveSharedSessionId } from "../scripts/host-compat.mjs";
 import { handleSessionStart } from "../scripts/session-start-snapshot.mjs";
 import { runDoctor } from "../skills/agy-doctor/scripts/doctor.mjs";
+import {
+  auditTranscriptFiles,
+  formatReport,
+  scanGuardrailsAudit,
+} from "../skills/token-audit/scripts/audit-sessions.mjs";
 
 test("resolveSharedSessionId prefers rootConversationId then parentConversationId then conversationId", () => {
   assert.equal(resolveSharedSessionId({ rootConversationId: "root-1", conversationId: "sub-1" }), "root-1");
@@ -318,6 +323,115 @@ test("v2.10.0 agy-doctor checks ~/.agents/skills duplicates, disabled MCP ACP bu
     assert.equal(codes.has("hub-db-bloat"), true);
     assert.equal(report.summary.disabledMcpServers, 1);
     assert.equal(report.summary.duplicateSkills, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decision.json literal key, and token-audit browser + guardrails telemetry", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-doctor-v212-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const cfgDir = path.join(geminiHome, "config");
+    fs.mkdirSync(path.join(cfgDir), { recursive: true });
+    fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "logs"), { recursive: true });
+
+    const adminPath = path.join(tmp, "admin_settings.json");
+    fs.writeFileSync(adminPath, JSON.stringify({ disabledPlugins: ["blocked-x"] }), "utf8");
+
+    const cliLog = path.join(geminiHome, "antigravity-cli", "logs", "cli.log");
+    fs.writeFileSync(
+      cliLog,
+      [
+        "WARN oauth token refresh failed: HTTP 429 Too Many Requests",
+        "WARN oauth token refresh failed: HTTP 429 Too Many Requests",
+        "WARN oauth token refresh failed: HTTP 429 Too Many Requests",
+      ].join("\n"),
+      "utf8",
+    );
+
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({ enabled: true, apiKey: "literal-key-not-allowed" }),
+      "utf8",
+    );
+
+    const docReport = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: adminPath,
+      cliLogPath: cliLog,
+    });
+    const codes = new Set(docReport.findings.map((f) => f.code));
+    assert.equal(codes.has("mdm-admin-settings"), true);
+    assert.equal(codes.has("cli-oauth-429-noise"), true);
+    assert.equal(codes.has("decision-config-literal-key"), true);
+
+    // Sub-flag enabled decision.json without env key emits decision-config-missing-env; UserPromptSubmit flat hook passes cleanly
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({ model: "gemini-decision-2", seamDecision: { enabled: true } }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "hooks.json"),
+      JSON.stringify({
+        "ups-test": {
+          UserPromptSubmit: [{ type: "command", command: "node -e \"process.stdout.write('{}')\"" }],
+        },
+      }),
+      "utf8",
+    );
+    const missingEnvReport = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    const missingCodes = new Set(missingEnvReport.findings.map((f) => f.code));
+    assert.equal(missingCodes.has("decision-config-missing-env"), true);
+    assert.equal(missingCodes.has("hooks-grouped-lifecycle-error"), false);
+
+    // token-audit treats built-in `browser` subagent as builtin(1x), not custom(4x-risk), and reads agy-guardrails audit.jsonl
+    const convDir = path.join(geminiHome, "antigravity-cli", "brain", "conv-b1", ".system_generated", "logs");
+    fs.mkdirSync(convDir, { recursive: true });
+    const tp = path.join(convDir, "transcript.jsonl");
+    fs.writeFileSync(
+      tp,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        input_tokens: 1000,
+        cache_read_tokens: 9000,
+        output_tokens: 100,
+        tool_calls: [
+          { name: "invoke_subagent", args: { TypeName: JSON.stringify("browser"), Model: JSON.stringify("flash") } },
+        ],
+      })}\n`,
+      "utf8",
+    );
+    const guardDir = path.join(geminiHome, "antigravity-cli", "plugin_data", "agy-guardrails");
+    fs.mkdirSync(guardDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(guardDir, "last-seen.json"),
+      JSON.stringify({ ts: new Date().toISOString(), v: "0.3.3", mode: "audit", tool: "run_command" }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(guardDir, "audit.jsonl"),
+      `${JSON.stringify({ ts: new Date().toISOString(), mode: "audit", decision: "allow", wouldDecision: "force_ask", ruleId: "rm-rf-danger" })}\n`,
+      "utf8",
+    );
+
+    const auditRep = auditTranscriptFiles([{ surface: "cli", path: tp }]);
+    assert.equal(auditRep.subagentBuiltinCalls, 1);
+    assert.equal(auditRep.subagentCustomCalls.size, 0);
+
+    const gt = scanGuardrailsAudit({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp });
+    assert.equal(gt.totalEvents, 1);
+    assert.equal(gt.byRule["rm-rf-danger"], 1);
+    const text = formatReport(auditRep, { guardrailsTelemetry: gt });
+    assert.match(text, /Guardrails telemetry \(agy-guardrails\): events=1/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   attachStdoutEpipeHandler,
+  loadSharedDecisionConfig,
   readDisabledPluginNames,
   readJsonFileSafe,
   readPluginVersion,
@@ -41,7 +42,7 @@ export const SKILLS_WARN_CHARS = 16_000;
 const ALLOWED_PLUGIN_DOTDIRS = new Set([".git", ".github", ".agents", ".claude", ".vscode"]);
 const SCRIPT_EXTS = new Set([".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".ps1", ".rb"]);
 
-const FLAT_LIFECYCLE_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
+const FLAT_LIFECYCLE_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop", "UserPromptSubmit"]);
 const GROUPED_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 
 function hasSchemaUnionKey(val, depth = 0) {
@@ -731,6 +732,77 @@ export function runDoctor(opts = {}) {
       code: "hub-db-bloat",
       target: firstBloatedHubTarget,
       message: `Antigravity Hub summary store file(s) are bloated: ${bloatedHubFiles.join(", ")} (long-lived sessions/subagents can grow SQLite/memory [#2430]; prune old conversations).`,
+    });
+  }
+
+  // 7. agy 1.5.32 / Hub 2.41.1 diagnostics: MDM admin_settings.json, CLI OAuth 429 noise, and shared decision.json safety
+  const adminSettingsPath =
+    opts.adminSettingsPath ||
+    (platform === "win32"
+      ? path.join(env.ProgramData || "C:\\ProgramData", "Antigravity", "admin_settings.json")
+      : "/etc/antigravity/admin_settings.json");
+  const adminCfg = readJsonFileSafe(adminSettingsPath);
+  if (adminCfg && typeof adminCfg === "object") {
+    const keys = Object.keys(adminCfg).slice(0, 6).join(", ");
+    findings.push({
+      severity: "INFO",
+      code: "mdm-admin-settings",
+      target: adminSettingsPath,
+      message: `Enterprise MDM admin_settings.json detected (agy >= 1.5.32; keys: ${keys || "present"}) — features or MCPs marked "disabled by admin" are enforced by host policy.`,
+    });
+  }
+
+  const cliLogPath = opts.cliLogPath || path.join(geminiHome, "antigravity-cli", "logs", "cli.log");
+  let oauth429Count = 0;
+  try {
+    if (cliLogPath && fs.existsSync(cliLogPath)) {
+      const st = fs.statSync(cliLogPath);
+      if (st.isFile() && st.size > 0) {
+        const readLen = Math.min(st.size, 64 * 1024);
+        const fd = fs.openSync(cliLogPath, "r");
+        try {
+          const buf = Buffer.alloc(readLen);
+          const n = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+          const tail = buf.subarray(0, n).toString("utf8");
+          const matches = tail.match(/(?:oauth|token)[^\r\n]{0,120}(?:\b429\b|too many requests)/gi);
+          oauth429Count = matches ? matches.length : 0;
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable log
+  }
+  if (oauth429Count >= 3) {
+    findings.push({
+      severity: "WARN",
+      code: "cli-oauth-429-noise",
+      target: cliLogPath,
+      message: `Detected ${oauth429Count} recent OAuth 429 rate-limit entries in cli.log tail — disable unused OAuth MCP servers (\`agy mcp disable <name>\`) to stop background refresh churn.`,
+    });
+  }
+
+  const decisionCfg = loadSharedDecisionConfig({ env, homeDir });
+  const decisionAnyEnabled = Boolean(
+    decisionCfg.enabled ||
+      decisionCfg.seamDecision?.enabled ||
+      decisionCfg.postToolFilter?.enabled ||
+      decisionCfg.dreamTriage?.enabled,
+  );
+  if (decisionCfg.literalApiKeyIgnored) {
+    findings.push({
+      severity: "ERROR",
+      code: "decision-config-literal-key",
+      target: decisionCfg.sourcePath || path.join(configDir, "decision.json"),
+      message: `decision.json contains a literal "apiKey" field (ignored for safety); remove it and reference an env variable via "apiKeyEnv" (default "GEMINI_API_KEY").`,
+    });
+  } else if (decisionCfg.sourcePath && decisionAnyEnabled && !decisionCfg.hasApiKey) {
+    findings.push({
+      severity: "INFO",
+      code: "decision-config-missing-env",
+      target: decisionCfg.sourcePath,
+      message: `decision.json enables ${decisionCfg.model}, but env var "${decisionCfg.apiKeyEnv}" is unset in this process (detached CLI/Herdr hooks will fail open until exported in the launcher environment).`,
     });
   }
 

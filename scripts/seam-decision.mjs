@@ -1,12 +1,14 @@
-// Zero-dependency opt-in `gemini-decision-1` milestone-seam detector for the
-// detached Herdr `dispatch` worker. Runs ONLY when `AGY_HERDR_SEAM_DECISION=on`
-// and `GEMINI_API_KEY` is present inside the gray zone (`seamMinTokens <= active < threshold`).
-// Redacts secrets defensively before any network I/O and always fails open (`approved: false`).
+// Zero-dependency opt-in `gemini-decision-2` milestone-seam detector for the
+// detached Herdr `dispatch` worker. Runs ONLY when opted in via
+// `AGY_HERDR_SEAM_DECISION=on` or `~/.gemini/config/decision.json` and the
+// configured API key env (`GEMINI_API_KEY` default) is present inside the gray zone
+// (`seamMinTokens <= active < threshold`). Redacts secrets defensively before any
+// network I/O and always fails open (`approved: false`).
 import fs from "node:fs";
-import { stripBom } from "./host-compat.mjs";
+import { loadSharedDecisionConfig, stripBom } from "./host-compat.mjs";
 
 export const DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-export const DEFAULT_SEAM_MODEL = "gemini-decision-1";
+export const DEFAULT_SEAM_MODEL = "gemini-decision-2";
 export const DEFAULT_SEAM_MIN_TOKENS_STR = "250K";
 export const DEFAULT_SEAM_THRESHOLD = 0.85;
 export const DEFAULT_SEAM_TIMEOUT_MS = 4_000;
@@ -59,19 +61,31 @@ export function redactForDecision(input) {
   return out;
 }
 
-export function resolveSeamDecisionEnabled(env = process.env) {
+export function resolveSeamDecisionEnabled(env = process.env, opts = {}) {
   const raw = String(env?.AGY_HERDR_SEAM_DECISION ?? "")
     .trim()
     .toLowerCase();
-  return ["1", "true", "yes", "on"].includes(raw);
+  if (raw) {
+    if (["1", "true", "yes", "on"].includes(raw)) return true;
+    if (["0", "false", "no", "off"].includes(raw)) return false;
+  }
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  if (typeof shared.seamDecision?.enabled === "boolean") return shared.seamDecision.enabled;
+  if (typeof shared.enabled === "boolean") return shared.enabled;
+  return false;
 }
 
-export function resolveSeamThreshold(env = process.env) {
+export function resolveSeamThreshold(env = process.env, opts = {}) {
   const raw = env?.AGY_HERDR_SEAM_THRESHOLD;
-  if (raw == null || String(raw).trim() === "") return DEFAULT_SEAM_THRESHOLD;
-  const n = Number(String(raw).trim());
-  if (!Number.isFinite(n) || n < 0.5 || n > 0.98) return DEFAULT_SEAM_THRESHOLD;
-  return n;
+  if (raw != null && String(raw).trim() !== "") {
+    const n = Number(String(raw).trim());
+    if (Number.isFinite(n) && n >= 0.5 && n <= 0.98) return n;
+    return DEFAULT_SEAM_THRESHOLD;
+  }
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  const cfgNum = Number(shared.seamDecision?.threshold);
+  if (Number.isFinite(cfgNum) && cfgNum >= 0.5 && cfgNum <= 0.98) return cfgNum;
+  return DEFAULT_SEAM_THRESHOLD;
 }
 
 export function resolveSeamMinTokens(
@@ -79,10 +93,19 @@ export function resolveSeamMinTokens(
   threshold = 360_000,
   parseTokenSpecFn = null,
   baseWindow = 1_048_576,
+  opts = {},
 ) {
   if (!threshold || threshold <= 0) return 0;
   const raw = env?.AGY_HERDR_SEAM_MIN_TOKENS;
-  const effectiveRaw = raw == null || String(raw).trim() === "" ? DEFAULT_SEAM_MIN_TOKENS_STR : String(raw).trim();
+  const shared =
+    raw == null || String(raw).trim() === "" ? loadSharedDecisionConfig({ env, homeDir: opts.homeDir }) : null;
+  const cfgMin = shared?.seamDecision?.minTokens;
+  const effectiveRaw =
+    raw != null && String(raw).trim() !== ""
+      ? String(raw).trim()
+      : cfgMin != null && String(cfgMin).trim() !== ""
+        ? String(cfgMin).trim()
+        : DEFAULT_SEAM_MIN_TOKENS_STR;
   let parsed;
   if (typeof parseTokenSpecFn === "function") {
     parsed = parseTokenSpecFn(effectiveRaw, baseWindow);
@@ -94,8 +117,9 @@ export function resolveSeamMinTokens(
   return parsed < threshold ? parsed : 0;
 }
 
-export function hasGeminiApiKey(env = process.env) {
-  return typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim().length > 0;
+export function hasGeminiApiKey(env = process.env, opts = {}) {
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  return shared.hasApiKey;
 }
 
 /**
@@ -179,15 +203,23 @@ export function extractRecentSeamTail(transcriptPath, maxEntries = 8) {
 }
 
 /**
- * Ask `gemini-decision-1` whether the current idle turn is a clean milestone seam
- * safe to compact now. Always fails open (`approved: false`) on any error.
+ * Ask `gemini-decision-2` in a single 3-question prefill pass (`clean_seam` noul +
+ * `compaction_urgency` score + `active_phase` choice) whether the current idle turn
+ * is a clean milestone seam safe to compact now. Always fails open (`approved: false`).
  */
 export async function evaluateSeamDecision(transcriptPath, env = process.env, opts = {}) {
-  const apiKey = String(opts.apiKey ?? env?.GEMINI_API_KEY ?? "").trim();
-  const threshold = Number.isFinite(opts.threshold) ? opts.threshold : resolveSeamThreshold(env);
-  const model = String(opts.model ?? env?.AGY_HERDR_DECISION_MODEL ?? DEFAULT_SEAM_MODEL).trim() || DEFAULT_SEAM_MODEL;
+  const shared = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
+  const apiKey = Object.hasOwn(opts, "apiKey") ? String(opts.apiKey ?? "").trim() : shared.apiKey;
+  const threshold = Number.isFinite(opts.threshold) ? opts.threshold : resolveSeamThreshold(env, opts);
+  const model =
+    String(opts.model || "").trim() ||
+    String(env?.AGY_HERDR_DECISION_MODEL || "").trim() ||
+    shared.model ||
+    DEFAULT_SEAM_MODEL;
   const baseUrl = String(opts.baseUrl ?? DEFAULT_DECISIONS_URL).trim() || DEFAULT_DECISIONS_URL;
-  const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(500, opts.timeoutMs) : DEFAULT_SEAM_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(opts.timeoutMs)
+    ? Math.max(500, opts.timeoutMs)
+    : (shared.timeoutMs ?? DEFAULT_SEAM_TIMEOUT_MS);
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
 
   if (!apiKey) return { ok: false, approved: false, status: "no_api_key", threshold };
@@ -207,6 +239,26 @@ export async function evaluateSeamDecision(transcriptPath, env = process.env, op
         criteria: {
           true_description: "A phase/task just finished or verified cleanly; no unresolved immediate failure.",
           false_description: "Mid-edit, mid-debugging, or right after an unresolved tool/command failure.",
+        },
+      },
+      compaction_urgency: {
+        type: "score",
+        instructions: "Rate how safe and beneficial it is to compact context right now.",
+        criteria: [
+          "Unsafe: mid-error or active unfinished edit loop; must hold compaction.",
+          "Caution: in-progress exploration; better to wait for a cleaner boundary.",
+          "Good boundary: step or verification completed cleanly.",
+          "Ideal milestone seam: phase wrapped up, verified, or awaiting new user direction.",
+        ],
+      },
+      active_phase: {
+        type: "choice",
+        instructions: "Identify the current phase of the session tail.",
+        criteria: {
+          debugging_error: "Actively diagnosing or recovering from a recent command/tool failure.",
+          mid_implementation: "Midway through multi-file edits before verification.",
+          verified_milestone: "Changes verified cleanly or awaiting next phase/user decision.",
+          exploratory_research: "Reading/searching context without an open edit or failure.",
         },
       },
     },
@@ -271,13 +323,33 @@ export async function evaluateSeamDecision(transcriptPath, env = process.env, op
 
   const prob = Number(ans.noul.toFixed(3));
   const confidence = typeof ans.confidence === "number" ? Number(ans.confidence.toFixed(3)) : null;
+  const urgAns = parsed?.answers?.compaction_urgency;
+  const urgencyScore =
+    typeof urgAns?.score === "number" && Number.isFinite(urgAns.score) ? Number(urgAns.score.toFixed(3)) : null;
+  const urgencyConfidence =
+    typeof urgAns?.confidence === "number" && Number.isFinite(urgAns.confidence)
+      ? Number(urgAns.confidence.toFixed(3))
+      : null;
+  const phaseAns = parsed?.answers?.active_phase;
+  const activePhase = typeof phaseAns?.choice === "string" && phaseAns.choice.trim() ? phaseAns.choice.trim() : null;
+  const activePhaseProb =
+    typeof phaseAns?.confidence === "number" && Number.isFinite(phaseAns.confidence)
+      ? Number(phaseAns.confidence.toFixed(3))
+      : null;
+  const debugVeto = activePhase === "debugging_error" && (activePhaseProb === null || activePhaseProb >= 0.7);
+  const approved = prob >= threshold && !debugVeto;
   const inputTokens = Number(parsed?.usage?.total_input_tokens ?? parsed?.usage?.input_tokens ?? 0) || 0;
   return {
     ok: true,
-    approved: prob >= threshold,
-    status: prob >= threshold ? "approved" : "hold",
+    approved,
+    status: approved ? "approved" : debugVeto ? "hold_debugging" : "hold",
+    model,
     prob,
     confidence,
+    urgencyScore,
+    urgencyConfidence,
+    activePhase,
+    activePhaseProb,
     threshold,
     latencyMs,
     inputTokens,

@@ -2,6 +2,15 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.12.0] - 2026-12-18
+
+### Added
+- **Shared `~/.gemini/config/decision.json` loader (`scripts/host-compat.mjs`):** Added `loadSharedDecisionConfig()` (with `~/.omp/agent/decision.json` fallback and literal `apiKey` rejection) so `seam-decision.mjs` and `post-tool-compress.mjs` share model, thresholds, and `apiKeyEnv` across CLI, Herdr, and Hub without shell-rc drift.
+- **3-question `gemini-decision-2` milestone-seam batch (`scripts/seam-decision.mjs`, `scripts/herdr-compact-hook.mjs`):** Switched default model to `gemini-decision-2` and upgraded `evaluateSeamDecision()` to evaluate `clean_seam` (`noul`), `compaction_urgency` (`score`), and `active_phase` (`choice`) in one zero-output-token prefill pass, vetoing premature compaction when `active_phase === "debugging_error"`.
+- **Opt-in `PostToolUse` Decision-2 middle-block survival filter (`scripts/post-tool-compress.mjs`):** When `AGY_POSTTOOL_DECISION_FILTER=on` (or `postToolFilter.enabled: true` in `decision.json`) and an API key is present, `> 12 KiB` log outputs score up to 20 redacted middle blocks via `gemini-decision-2` (`<= 2.5s` timeout, fail-open) to preserve actionable middle context and cut `spill_rereads`.
+- **`token-audit` `agy-guardrails` telemetry integration & `browser` subagent fix (`skills/token-audit/scripts/audit-sessions.mjs`):** Added `"browser"` to `BUILTIN_SUBAGENTS` (stops misclassifying built-in browser subagents as `custom(4x-risk)`) and added `scanGuardrailsAudit()` to report `agy-guardrails` `audit.jsonl` / `last-seen.json` telemetry alongside token metrics.
+- **`agy 1.5.32` / Hub `2.41.1` checks in `/agy-doctor` (`skills/agy-doctor/scripts/doctor.mjs`):** Added `UserPromptSubmit` flat-lifecycle support, `mdm-admin-settings` detection, `cli-oauth-429-noise` scan of `cli.log`, and `decision-config-literal-key` / `decision-config-missing-env` audits.
+
 ## [2.11.0] - 2026-12-11
 
 ### Added

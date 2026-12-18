@@ -615,3 +615,64 @@ export function discoverBuiltinSkillDirs(opts = {}) {
   add(path.join(geminiRoot, "antigravity", "builtin", "skills"));
   return candidates;
 }
+
+const VALID_DECISION_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/**
+ * Load non-secret shared Decision API config from `<GEMINI_HOME>/config/decision.json`
+ * (falling back to `~/.omp/agent/decision.json`). Refuses literal `apiKey` fields
+ * in config files; secrets are read exclusively from `env[apiKeyEnv]`.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ */
+export function loadSharedDecisionConfig(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const geminiConfig = resolveGeminiConfigDir({ env, homeDir: home });
+  const ompAgentDir =
+    (env.PI_CODING_AGENT_DIR || "").trim() ||
+    ((env.PI_CONFIG_DIR || "").trim()
+      ? path.join(env.PI_CONFIG_DIR.trim(), "agent")
+      : path.join(home, ".omp", "agent"));
+
+  const geminiPath = path.join(geminiConfig, "decision.json");
+  const ompPath = path.join(path.resolve(ompAgentDir), "decision.json");
+  let sourcePath = null;
+  let raw = readJsonFileSafe(geminiPath);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    sourcePath = geminiPath;
+  } else {
+    raw = readJsonFileSafe(ompPath);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      sourcePath = ompPath;
+    } else {
+      raw = null;
+    }
+  }
+
+  const literalApiKeyIgnored = Boolean(raw && ("apiKey" in raw || "api_key" in raw));
+  const rawEnvName = typeof raw?.apiKeyEnv === "string" ? raw.apiKeyEnv.trim() : "";
+  const apiKeyEnv = VALID_DECISION_ENV_NAME_RE.test(rawEnvName) ? rawEnvName : "GEMINI_API_KEY";
+  const apiKey = typeof env?.[apiKeyEnv] === "string" ? env[apiKeyEnv].trim() : "";
+
+  const envModel = String(env?.AGY_DECISION_MODEL || env?.GEMINI_DECISION_MODEL || "").trim();
+  const cfgModel = typeof raw?.model === "string" ? raw.model.trim() : "";
+  const model = envModel || cfgModel || "gemini-decision-2";
+
+  const rawTimeout = Number(raw?.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 30_000 ? Math.floor(rawTimeout) : null;
+
+  return {
+    sourcePath,
+    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : undefined,
+    model,
+    apiKeyEnv,
+    apiKey,
+    hasApiKey: apiKey.length > 0,
+    timeoutMs,
+    literalApiKeyIgnored,
+    seamDecision: raw?.seamDecision && typeof raw.seamDecision === "object" ? raw.seamDecision : {},
+    postToolFilter: raw?.postToolFilter && typeof raw.postToolFilter === "object" ? raw.postToolFilter : {},
+    dreamTriage: raw?.dreamTriage && typeof raw.dreamTriage === "object" ? raw.dreamTriage : {},
+  };
+}

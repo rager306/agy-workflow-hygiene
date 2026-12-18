@@ -9,6 +9,7 @@ import {
   compressToolResult,
   DEFAULT_MAX_CHARS,
   handlePostToolUse,
+  handlePostToolUseAsync,
 } from "../scripts/post-tool-compress.mjs";
 
 test("handlePostToolUse passes through short outputs, missing result, non-run_command, and disabled env", () => {
@@ -268,6 +269,92 @@ test("handlePostToolUse compresses call_mcp_tool below 10 KiB cliff and summariz
     } catch {
       // ignore symlink EPERM on unprivileged Windows
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v2.12.0 handlePostToolUseAsync runs opt-in Decision 2 middle-block survival filter on >12 KiB logs and fails open", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wh-posttool-dec2-"));
+  try {
+    const fakeKey = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    const lines = [];
+    for (let i = 1; i <= 260; i += 1) {
+      if (i === 130) {
+        lines.push(`NOTE: critical schema migration warning at step 130 (redacted check ${fakeKey})`);
+      } else {
+        lines.push(`verbose build log line ${i}: ${"x".repeat(55)}`);
+      }
+    }
+    const raw = lines.join("\n");
+    assert.ok(raw.length > 12_288);
+
+    let seenBody = null;
+    const out = await handlePostToolUseAsync(
+      {
+        conversationId: "conv-dec2",
+        toolCall: { name: "run_command", args: { CommandLine: "npm run build" } },
+        result: raw,
+      },
+      {
+        AGY_POSTTOOL_DECISION_FILTER: "on",
+        AGY_POSTTOOL_SPILL_DIR: tmpDir,
+        GEMINI_API_KEY: "dummy-key",
+      },
+      {
+        fetchFn: async (_url, init) => {
+          seenBody = JSON.parse(init.body);
+          const answers = {};
+          for (const qk of Object.keys(seenBody.questions)) {
+            answers[qk] = { type: "noul", noul: qk === "keep_b10" ? 0.91 : 0.1, confidence: 0.9 };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ answers }) };
+        },
+      },
+    );
+    assert.equal(seenBody?.model, "gemini-decision-2");
+    assert.equal(seenBody?.input.includes(fakeKey), false, "Must redact secrets before sending blocks");
+    assert.match(out.overwriteResult, /\[Key middle blocks \(Decision 2, 1\)\]/);
+    assert.ok(
+      out.overwriteResult.length <= DEFAULT_MAX_CHARS,
+      `Expected <=${DEFAULT_MAX_CHARS}, got ${out.overwriteResult.length}`,
+    );
+
+    // Shared decision.json postToolFilter.enabled activates filter without AGY_POSTTOOL_DECISION_FILTER env
+    const geminiHome = path.join(tmpDir, ".gemini");
+    fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiHome, "config", "decision.json"),
+      JSON.stringify({ model: "gemini-decision-2", postToolFilter: { enabled: true } }),
+      "utf8",
+    );
+    let cfgCalls = 0;
+    const cfgOut = await handlePostToolUseAsync(
+      { toolCall: { name: "run_command" }, result: raw },
+      { GEMINI_HOME: geminiHome, HOME: tmpDir, AGY_POSTTOOL_SPILL_DIR: tmpDir, GEMINI_API_KEY: "dummy-key" },
+      {
+        homeDir: tmpDir,
+        fetchFn: async () => {
+          cfgCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ answers: { keep_b10: { type: "noul", noul: 0.89, confidence: 0.89 } } }),
+          };
+        },
+      },
+    );
+    assert.equal(cfgCalls, 1);
+    assert.match(cfgOut.overwriteResult, /Decision 2/);
+
+    // Fails open to deterministic compression on HTTP 500
+    const failOpen = await handlePostToolUseAsync(
+      { toolCall: { name: "run_command" }, result: raw },
+      { AGY_POSTTOOL_DECISION_FILTER: "on", AGY_POSTTOOL_SPILL_DIR: tmpDir, GEMINI_API_KEY: "dummy-key" },
+      { fetchFn: async () => ({ ok: false, status: 500, text: async () => "err" }) },
+    );
+    assert.match(failOpen.overwriteResult, /Compressed by workflow-hygiene@/);
+    assert.equal(failOpen.overwriteResult.includes("Decision 2"), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
