@@ -788,7 +788,9 @@ export function runDoctor(opts = {}) {
     decisionCfg.enabled ||
       decisionCfg.seamDecision?.enabled ||
       decisionCfg.postToolFilter?.enabled ||
-      decisionCfg.dreamTriage?.enabled,
+      decisionCfg.dreamTriage?.enabled ||
+      decisionCfg.guardrailsGrayZone?.enabled ||
+      decisionCfg.mailWatcher?.enabled,
   );
   if (decisionCfg.literalApiKeyIgnored) {
     findings.push({

@@ -419,7 +419,14 @@ test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decisio
     );
     fs.writeFileSync(
       path.join(guardDir, "audit.jsonl"),
-      `${JSON.stringify({ ts: new Date().toISOString(), mode: "audit", decision: "allow", wouldDecision: "force_ask", ruleId: "rm-rf-danger" })}\n`,
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        mode: "enforce",
+        decision: "allow",
+        wouldDecision: "force_ask",
+        ruleId: "rm-rf-danger",
+        decisionGate: { status: "downgraded_allow", model: "gemini-decision-2", pBenign: 0.96 },
+      })}\n`,
       "utf8",
     );
 
@@ -430,8 +437,29 @@ test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decisio
     const gt = scanGuardrailsAudit({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp });
     assert.equal(gt.totalEvents, 1);
     assert.equal(gt.byRule["rm-rf-danger"], 1);
+    assert.equal(gt.byDecisionGate.downgraded_allow, 1);
     const text = formatReport(auditRep, { guardrailsTelemetry: gt });
     assert.match(text, /Guardrails telemetry \(agy-guardrails\): events=1/);
+    assert.match(text, /decision2=\[downgraded_allow=1\]/);
+
+    // v2.12.1: guardrailsGrayZone & mailWatcher sub-flags in decision.json also trigger decision-config-missing-env
+    for (const subCfg of [{ guardrailsGrayZone: { enabled: true } }, { mailWatcher: { enabled: true } }]) {
+      fs.writeFileSync(
+        path.join(cfgDir, "decision.json"),
+        JSON.stringify({ model: "gemini-decision-2", ...subCfg }),
+        "utf8",
+      );
+      const subRep = runDoctor({
+        env: { GEMINI_HOME: geminiHome, HOME: tmp },
+        homeDir: tmp,
+        adminSettingsPath: path.join(tmp, "missing-admin.json"),
+        cliLogPath: path.join(tmp, "missing-cli.log"),
+      });
+      assert.equal(
+        subRep.findings.some((f) => f.code === "decision-config-missing-env"),
+        true,
+      );
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

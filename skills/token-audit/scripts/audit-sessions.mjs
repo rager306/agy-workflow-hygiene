@@ -350,6 +350,7 @@ export function scanGuardrailsAudit(opts = {}) {
   const byDecision = {};
   const byWouldDecision = {};
   const byRule = {};
+  const byDecisionGate = {};
   const activeSurfaces = {};
 
   for (const [surf, dir] of surfaces) {
@@ -390,11 +391,15 @@ export function scanGuardrailsAudit(opts = {}) {
       byDecision[dec] = (byDecision[dec] || 0) + 1;
       byWouldDecision[would] = (byWouldDecision[would] || 0) + 1;
       byRule[rule] = (byRule[rule] || 0) + 1;
+      if (ev.decisionGate && typeof ev.decisionGate === "object" && typeof ev.decisionGate.status === "string") {
+        const gs = ev.decisionGate.status.trim();
+        if (gs) byDecisionGate[gs] = (byDecisionGate[gs] || 0) + 1;
+      }
     }
   }
 
   if (totalEvents === 0 && Object.keys(activeSurfaces).length === 0) return null;
-  return { totalEvents, activeSurfaces, byDecision, byWouldDecision, byRule };
+  return { totalEvents, activeSurfaces, byDecision, byWouldDecision, byRule, byDecisionGate };
 }
 
 export function scanMcpConfig(opts = {}) {
@@ -1481,10 +1486,16 @@ export function formatReport(r, opts = {}) {
       .slice(0, 5)
       .map(([k, v]) => `${k}=${v}`)
       .join(", ");
+    const gateParts = Object.entries(gt.byDecisionGate || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
     lines.push(
       `- Guardrails telemetry (agy-guardrails): events=${gt.totalEvents}` +
         `${surfs ? ` | active=[${surfs}]` : ""}` +
-        `${topRules ? ` | rules=[${topRules}]` : ""}`,
+        `${topRules ? ` | rules=[${topRules}]` : ""}` +
+        `${gateParts ? ` | decision2=[${gateParts}]` : ""}`,
     );
   }
   return lines.join("\n");

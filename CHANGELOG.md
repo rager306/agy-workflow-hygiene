@@ -2,6 +2,13 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.12.1] - 2026-12-18
+
+### Fixed
+- **Full `decision.json` sub-block parity in `host-compat.mjs` and `/agy-doctor`:** Exposed `guardrailsGrayZone` and `mailWatcher` in `loadSharedDecisionConfig()` and checked them in `doctor.mjs` `decisionAnyEnabled`, so `decision-config-missing-env` detects missing `GEMINI_API_KEY` across all five plugin sub-blocks.
+- **Deadline-headroom clamping in `post-tool-compress.mjs`:** `runCli()` passes `deadlineAt` to `handlePostToolUseAsync()` so the optional `gemini-decision-2` middle-block filter clamps its timeout inside remaining hook headroom (or skips cleanly when `< 400ms` remain), guaranteeing deterministic compression always completes before the `4.5s` watchdog.
+- **`token-audit` `agy-guardrails@0.4.0` `decisionGate` breakdown:** `scanGuardrailsAudit()` and text reports now surface `decisionGate` counts (`downgraded_allow`, `escalated_deny`, etc.) recorded by `agy-guardrails >= 0.4.0`.
+
 ## [2.12.0] - 2026-12-18
 
 ### Added

@@ -355,6 +355,22 @@ test("v2.12.0 handlePostToolUseAsync runs opt-in Decision 2 middle-block surviva
     );
     assert.match(failOpen.overwriteResult, /Compressed by workflow-hygiene@/);
     assert.equal(failOpen.overwriteResult.includes("Decision 2"), false);
+
+    // Exhausted deadlineAt headroom skips Decision API and preserves deterministic compression
+    let budgetCalls = 0;
+    const tightBudget = await handlePostToolUseAsync(
+      { toolCall: { name: "run_command" }, result: raw },
+      { AGY_POSTTOOL_DECISION_FILTER: "on", AGY_POSTTOOL_SPILL_DIR: tmpDir, GEMINI_API_KEY: "dummy-key" },
+      {
+        deadlineAt: Date.now() + 500,
+        fetchFn: async () => {
+          budgetCalls += 1;
+          throw new Error("should not be called");
+        },
+      },
+    );
+    assert.equal(budgetCalls, 0);
+    assert.match(tightBudget.overwriteResult, /Compressed by workflow-hygiene@/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

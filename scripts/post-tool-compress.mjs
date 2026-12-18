@@ -736,14 +736,19 @@ export async function handlePostToolUseAsync(payload, env = process.env, opts = 
       classifyOutputKind(sourceText) === "log" &&
       resolvePostToolDecisionEnabled(env, opts)
     ) {
-      decisionBlocks = await selectHighSalienceMiddleBlocks(sourceText, env, {
-        ...opts,
-        maxChars,
-        headLines,
-        tailLines,
-        toolName,
-        cmdHint: payload?.toolCall?.args?.CommandLine || "",
-      });
+      const remainingMs = Number.isFinite(opts.deadlineAt) ? Math.floor(opts.deadlineAt - Date.now() - 400) : null;
+      if (remainingMs === null || remainingMs >= 400) {
+        const requestedTimeout = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : DEFAULT_DECISION_FILTER_TIMEOUT_MS;
+        decisionBlocks = await selectHighSalienceMiddleBlocks(sourceText, env, {
+          ...opts,
+          ...(remainingMs !== null ? { timeoutMs: Math.min(requestedTimeout, remainingMs) } : {}),
+          maxChars,
+          headLines,
+          tailLines,
+          toolName,
+          cmdHint: payload?.toolCall?.args?.CommandLine || "",
+        });
+      }
     }
 
     const compressed = compressToolResult(sourceText, {
@@ -761,10 +766,11 @@ export async function handlePostToolUseAsync(payload, env = process.env, opts = 
 }
 
 export async function runCli() {
+  const deadlineAt = Date.now() + 4_500;
   const stopWatchdog = installHookWatchdog(4_500, "{}");
   try {
     const payload = await readStdinPayloadAsync();
-    const out = await handlePostToolUseAsync(payload, process.env);
+    const out = await handlePostToolUseAsync(payload, process.env, { deadlineAt });
     process.stdout.write(JSON.stringify(out));
   } catch {
     process.stdout.write("{}");

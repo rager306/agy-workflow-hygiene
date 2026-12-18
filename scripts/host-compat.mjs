@@ -674,5 +674,8 @@ export function loadSharedDecisionConfig(opts = {}) {
     seamDecision: raw?.seamDecision && typeof raw.seamDecision === "object" ? raw.seamDecision : {},
     postToolFilter: raw?.postToolFilter && typeof raw.postToolFilter === "object" ? raw.postToolFilter : {},
     dreamTriage: raw?.dreamTriage && typeof raw.dreamTriage === "object" ? raw.dreamTriage : {},
+    guardrailsGrayZone:
+      raw?.guardrailsGrayZone && typeof raw.guardrailsGrayZone === "object" ? raw.guardrailsGrayZone : {},
+    mailWatcher: raw?.mailWatcher && typeof raw.mailWatcher === "object" ? raw.mailWatcher : {},
   };
 }
