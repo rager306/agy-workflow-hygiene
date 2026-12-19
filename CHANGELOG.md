@@ -2,6 +2,12 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.15.0] - 2026-12-19
+
+### Added
+- **Opt-in multimodal inspection gate (`scripts/media-gate.mjs`):** Deterministically routes `>= 150K`-token sessions (`R8` multimodal TTFT cliff), bulk (`>= 3` images), and large (`>= 1.5 MiB`) image reads to a read-only `research` subagent (`0ms / $0`), with optional gray-zone `gemini-decision-2 -> gemini-decision-1` classification (`AGY_MEDIA_GATE_DECISION=on` or `decision.json` `mediaGate.enabled`) and spread-aware low-confidence (`< 0.72`) fail-safe delegation.
+- **`--cwd` alias in `agy-doctor` (`skills/agy-doctor/scripts/doctor.mjs`):** Accepts `--cwd <dir>` and `--cwd=<dir>` alongside `--workspace <dir>` for ergonomic parity with other Antigravity CLI scripts.
+
 ## [2.14.0] - 2026-12-19
 
 ### Added

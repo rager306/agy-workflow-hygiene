@@ -784,5 +784,6 @@ export function loadSharedDecisionConfig(opts = {}) {
     guardrailsGrayZone:
       raw?.guardrailsGrayZone && typeof raw.guardrailsGrayZone === "object" ? raw.guardrailsGrayZone : {},
     mailWatcher: raw?.mailWatcher && typeof raw.mailWatcher === "object" ? raw.mailWatcher : {},
+    mediaGate: raw?.mediaGate && typeof raw.mediaGate === "object" ? raw.mediaGate : {},
   };
 }

@@ -790,7 +790,8 @@ export function runDoctor(opts = {}) {
       decisionCfg.postToolFilter?.enabled ||
       decisionCfg.dreamTriage?.enabled ||
       decisionCfg.guardrailsGrayZone?.enabled ||
-      decisionCfg.mailWatcher?.enabled,
+      decisionCfg.mailWatcher?.enabled ||
+      decisionCfg.mediaGate?.enabled,
   );
   if (decisionCfg.literalApiKeyIgnored) {
     findings.push({
@@ -945,9 +946,13 @@ export function parseArgs(argv) {
     if (a === "--json") opts.json = true;
     else if (a === "--strict") opts.strict = true;
     else if (a === "--with-usage") opts.withUsage = true;
-    else if (a === "--workspace") {
-      if (i + 1 >= argv.length) throw new Error("Missing value for --workspace");
+    else if (a === "--workspace" || a === "--cwd") {
+      if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
       opts.workspace = argv[++i];
+    } else if (a.startsWith("--workspace=") || a.startsWith("--cwd=")) {
+      const val = a.slice(a.indexOf("=") + 1).trim();
+      if (!val) throw new Error(`Missing value for ${a.slice(0, a.indexOf("="))}`);
+      opts.workspace = val;
     } else if (a === "--help" || a === "-h") {
       opts.help = true;
     } else {
@@ -968,7 +973,7 @@ export function runCli(argv = process.argv.slice(2)) {
   }
   if (opts.help) {
     process.stdout.write(
-      `Usage: node doctor.mjs [--workspace <dir>] [--json] [--strict] [--with-usage]\n` +
+      `Usage: node doctor.mjs [--workspace <dir> | --cwd <dir>] [--json] [--strict] [--with-usage]\n` +
         `Audits Antigravity plugins, 4x custom agents, 20K rules budget, hooks, and MCP Turn-1 footprint.\n`,
     );
     return 0;

@@ -10,7 +10,7 @@ import {
 } from "../scripts/herdr-compact-hook.mjs";
 import { isPluginInstalled, resolveSharedSessionId } from "../scripts/host-compat.mjs";
 import { handleSessionStart } from "../scripts/session-start-snapshot.mjs";
-import { runDoctor } from "../skills/agy-doctor/scripts/doctor.mjs";
+import { parseArgs, runDoctor } from "../skills/agy-doctor/scripts/doctor.mjs";
 import {
   auditTranscriptFiles,
   formatReport,
@@ -442,8 +442,12 @@ test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decisio
     assert.match(text, /Guardrails telemetry \(agy-guardrails\): events=1/);
     assert.match(text, /decision2=\[downgraded_allow=1\]/);
 
-    // v2.12.1: guardrailsGrayZone & mailWatcher sub-flags in decision.json also trigger decision-config-missing-env
-    for (const subCfg of [{ guardrailsGrayZone: { enabled: true } }, { mailWatcher: { enabled: true } }]) {
+    // v2.12.1+: guardrailsGrayZone, mailWatcher, & mediaGate sub-flags in decision.json trigger decision-config-missing-env
+    for (const subCfg of [
+      { guardrailsGrayZone: { enabled: true } },
+      { mailWatcher: { enabled: true } },
+      { mediaGate: { enabled: true } },
+    ]) {
       fs.writeFileSync(
         path.join(cfgDir, "decision.json"),
         JSON.stringify({ model: "gemini-decision-2", ...subCfg }),
@@ -561,4 +565,13 @@ test("v2.12.0 agy-doctor checks MDM admin_settings, CLI OAuth 429 noise, decisio
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("v2.15.0 agy-doctor parseArgs supports --cwd alias alongside --workspace", () => {
+  assert.equal(parseArgs(["--workspace", "/tmp/demo-a"]).workspace, "/tmp/demo-a");
+  assert.equal(parseArgs(["--cwd", "/tmp/demo-b"]).workspace, "/tmp/demo-b");
+  assert.equal(parseArgs(["--cwd=/tmp/demo-c", "--json"]).workspace, "/tmp/demo-c");
+  assert.equal(parseArgs(["--workspace=/tmp/demo-d"]).workspace, "/tmp/demo-d");
+  assert.throws(() => parseArgs(["--cwd"]), /Missing value for --cwd/);
+  assert.throws(() => parseArgs(["--cwd="]), /Missing value for --cwd/);
 });
