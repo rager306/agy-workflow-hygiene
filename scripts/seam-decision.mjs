@@ -9,6 +9,7 @@ import { loadSharedDecisionConfig, stripBom } from "./host-compat.mjs";
 
 export const DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
 export const DEFAULT_SEAM_MODEL = "gemini-decision-2";
+export const LEGACY_SEAM_MODEL = "gemini-decision-1";
 export const DEFAULT_SEAM_MIN_TOKENS_STR = "250K";
 export const DEFAULT_SEAM_THRESHOLD = 0.85;
 export const DEFAULT_SEAM_TIMEOUT_MS = 4_000;
@@ -228,76 +229,87 @@ export async function evaluateSeamDecision(transcriptPath, env = process.env, op
   const input = extractRecentSeamTail(transcriptPath, 8);
   if (!input) return { ok: false, approved: false, status: "empty_tail", threshold };
 
-  const body = JSON.stringify({
-    model,
-    input,
-    questions: {
-      clean_seam: {
-        type: "noul",
-        instructions:
-          "Is the conversation at a clean milestone seam (e.g., task completed, tests passed, or phase wrapped up) where compacting context now will not disrupt an active debugging or edit loop?",
-        criteria: {
-          true_description: "A phase/task just finished or verified cleanly; no unresolved immediate failure.",
-          false_description: "Mid-edit, mid-debugging, or right after an unresolved tool/command failure.",
-        },
-      },
-      compaction_urgency: {
-        type: "score",
-        instructions: "Rate how safe and beneficial it is to compact context right now.",
-        criteria: [
-          "Unsafe: mid-error or active unfinished edit loop; must hold compaction.",
-          "Caution: in-progress exploration; better to wait for a cleaner boundary.",
-          "Good boundary: step or verification completed cleanly.",
-          "Ideal milestone seam: phase wrapped up, verified, or awaiting new user direction.",
-        ],
-      },
-      active_phase: {
-        type: "choice",
-        instructions: "Identify the current phase of the session tail.",
-        criteria: {
-          debugging_error: "Actively diagnosing or recovering from a recent command/tool failure.",
-          mid_implementation: "Midway through multi-file edits before verification.",
-          verified_milestone: "Changes verified cleanly or awaiting next phase/user decision.",
-          exploratory_research: "Reading/searching context without an open edit or failure.",
-        },
+  const questions = {
+    clean_seam: {
+      type: "noul",
+      instructions:
+        "Is the conversation at a clean milestone seam (e.g., task completed, tests passed, or phase wrapped up) where compacting context now will not disrupt an active debugging or edit loop?",
+      criteria: {
+        true_description: "A phase/task just finished or verified cleanly; no unresolved immediate failure.",
+        false_description: "Mid-edit, mid-debugging, or right after an unresolved tool/command failure.",
       },
     },
-  });
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
-  if (typeof timer.unref === "function") timer.unref();
-
-  const startedAt = Date.now();
-  let response;
-  let rawText;
-  try {
-    response = await fetchFn(baseUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
+    compaction_urgency: {
+      type: "score",
+      instructions: "Rate how safe and beneficial it is to compact context right now.",
+      criteria: [
+        "Unsafe: mid-error or active unfinished edit loop; must hold compaction.",
+        "Caution: in-progress exploration; better to wait for a cleaner boundary.",
+        "Good boundary: step or verification completed cleanly.",
+        "Ideal milestone seam: phase wrapped up, verified, or awaiting new user direction.",
+      ],
+    },
+    active_phase: {
+      type: "choice",
+      instructions: "Identify the current phase of the session tail.",
+      criteria: {
+        debugging_error: "Actively diagnosing or recovering from a recent command/tool failure.",
+        mid_implementation: "Midway through multi-file edits before verification.",
+        verified_milestone: "Changes verified cleanly or awaiting next phase/user decision.",
+        exploratory_research: "Reading/searching context without an open edit or failure.",
       },
-      body,
-      signal: controller.signal,
-    });
-    rawText = await response.text();
-  } catch (err) {
-    return {
-      ok: false,
-      approved: false,
-      status: "fetch_error",
-      threshold,
-      latencyMs: Date.now() - startedAt,
-      error: redactForDecision(err instanceof Error ? err.message : String(err)).slice(0, 160),
-    };
-  } finally {
-    clearTimeout(timer);
+    },
+  };
+
+  const allowFallback = opts.allowFallback !== false;
+  const candidateModels =
+    allowFallback && model === DEFAULT_SEAM_MODEL ? [DEFAULT_SEAM_MODEL, LEGACY_SEAM_MODEL] : [model];
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + timeoutMs;
+  let activeModel = candidateModels[0];
+  let response;
+  let rawText = "";
+
+  for (let i = 0; i < candidateModels.length; i += 1) {
+    activeModel = candidateModels[i];
+    const remainingMs = Math.max(300, deadlineAt - Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`timeout after ${remainingMs}ms`)), remainingMs);
+    if (typeof timer.unref === "function") timer.unref();
+    try {
+      response = await fetchFn(baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({ model: activeModel, input, questions }),
+        signal: controller.signal,
+      });
+      rawText = await response.text();
+    } catch (err) {
+      return {
+        ok: false,
+        approved: false,
+        status: "fetch_error",
+        threshold,
+        latencyMs: Date.now() - startedAt,
+        error: redactForDecision(err instanceof Error ? err.message : String(err)).slice(0, 160),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+    const canFallback =
+      !response.ok &&
+      (response.status === 404 || response.status === 429) &&
+      i + 1 < candidateModels.length &&
+      deadlineAt - Date.now() >= 400;
+    if (!canFallback) break;
   }
   const latencyMs = Date.now() - startedAt;
 
   if (!response.ok) {
-    return { ok: false, approved: false, status: `http_${response.status}`, threshold, latencyMs };
+    return { ok: false, approved: false, status: `http_${response.status}`, model: activeModel, threshold, latencyMs };
   }
 
   let parsed;
@@ -322,7 +334,8 @@ export async function evaluateSeamDecision(transcriptPath, env = process.env, op
   }
 
   const prob = Number(ans.noul.toFixed(3));
-  const confidence = typeof ans.confidence === "number" ? Number(ans.confidence.toFixed(3)) : null;
+  const confidence =
+    typeof ans.confidence === "number" && Number.isFinite(ans.confidence) ? Number(ans.confidence.toFixed(3)) : null;
   const urgAns = parsed?.answers?.compaction_urgency;
   const urgencyScore =
     typeof urgAns?.score === "number" && Number.isFinite(urgAns.score) ? Number(urgAns.score.toFixed(3)) : null;
@@ -343,7 +356,8 @@ export async function evaluateSeamDecision(transcriptPath, env = process.env, op
     ok: true,
     approved,
     status: approved ? "approved" : debugVeto ? "hold_debugging" : "hold",
-    model,
+    model: activeModel,
+    fallbackFrom: activeModel !== model ? model : null,
     prob,
     confidence,
     urgencyScore,

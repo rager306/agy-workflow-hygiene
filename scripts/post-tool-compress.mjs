@@ -655,26 +655,52 @@ export async function selectHighSalienceMiddleBlocks(sourceText, env = process.e
     : DEFAULT_DECISION_FILTER_TIMEOUT_MS;
   const threshold = Number.isFinite(opts.threshold) ? opts.threshold : DEFAULT_DECISION_FILTER_THRESHOLD;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
-  if (typeof timer.unref === "function") timer.unref();
+  const allowFallback = opts.allowFallback !== false;
+  const candidateModels =
+    allowFallback && model === DEFAULT_SEAM_MODEL ? [DEFAULT_SEAM_MODEL, "gemini-decision-1"] : [model];
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + timeoutMs;
 
   try {
-    const res = await fetchFn(baseUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({ model, input, questions }),
-      signal: controller.signal,
-    });
-    if (!res.ok) return [];
-    const parsed = JSON.parse(await res.text());
+    let res = null;
+    let rawText = "";
+    for (let i = 0; i < candidateModels.length; i += 1) {
+      const activeModel = candidateModels[i];
+      const remainingMs = Math.max(300, deadlineAt - Date.now());
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error(`timeout after ${remainingMs}ms`)), remainingMs);
+      if (typeof timer.unref === "function") timer.unref();
+      try {
+        res = await fetchFn(baseUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: JSON.stringify({ model: activeModel, input, questions }),
+          signal: controller.signal,
+        });
+        rawText = await res.text();
+      } finally {
+        clearTimeout(timer);
+      }
+      const canFallback =
+        !res.ok &&
+        (res.status === 404 || res.status === 429) &&
+        i + 1 < candidateModels.length &&
+        deadlineAt - Date.now() >= 400;
+      if (!canFallback) break;
+    }
+    if (!res?.ok) return [];
+    const parsed = JSON.parse(rawText);
     if (parsed?.prompt_feedback?.block_reason || !parsed?.answers) return [];
 
     const scored = [];
     for (const b of blocks) {
-      const p = parsed.answers[`keep_${b.id}`]?.noul;
-      if (typeof p === "number" && Number.isFinite(p) && p >= threshold) {
-        scored.push({ block: b, p });
+      const ans = parsed.answers[`keep_${b.id}`];
+      const p = ans?.noul;
+      const conf = typeof ans?.confidence === "number" && Number.isFinite(ans.confidence) ? ans.confidence : null;
+      // Spread-aware confidence guard: fail-safe keep borderline uncertain blocks (conf < 0.72, p >= 0.35)
+      const lowConfKeep = conf !== null && conf < 0.72 && typeof p === "number" && Number.isFinite(p) && p >= 0.35;
+      if (typeof p === "number" && Number.isFinite(p) && (p >= threshold || lowConfKeep)) {
+        scored.push({ block: b, p, lowConfKeep: lowConfKeep && p < threshold });
       }
     }
     scored.sort((a, b) => b.p - a.p || a.block.startLine - b.block.startLine);
@@ -682,9 +708,10 @@ export async function selectHighSalienceMiddleBlocks(sourceText, env = process.e
     const out = [];
     let usedChars = 0;
     const maxBudget = Math.max(600, Math.floor((opts.maxChars ?? DEFAULT_MAX_CHARS) * 0.25));
-    for (const { block, p } of scored.slice(0, 3)) {
+    for (const { block, p, lowConfKeep } of scored.slice(0, 3)) {
       const clipped = block.raw.length > 420 ? `${block.raw.slice(0, 417)}...` : block.raw;
-      const entry = `L${block.startLine}-L${block.endLine} (p=${p.toFixed(2)}):\n${closeOpenCodeFence(clipped)}`;
+      const tag = lowConfKeep ? `p=${p.toFixed(2)}, uncertain` : `p=${p.toFixed(2)}`;
+      const entry = `L${block.startLine}-L${block.endLine} (${tag}):\n${closeOpenCodeFence(clipped)}`;
       if (usedChars + entry.length > maxBudget && out.length > 0) break;
       out.push(entry);
       usedChars += entry.length;
@@ -692,8 +719,6 @@ export async function selectHighSalienceMiddleBlocks(sourceText, env = process.e
     return out;
   } catch {
     return [];
-  } finally {
-    clearTimeout(timer);
   }
 }
 

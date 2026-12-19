@@ -371,6 +371,39 @@ test("v2.12.0 handlePostToolUseAsync runs opt-in Decision 2 middle-block surviva
     );
     assert.equal(budgetCalls, 0);
     assert.match(tightBudget.overwriteResult, /Compressed by workflow-hygiene@/);
+
+    // v2.14.0: 429 cascades to gemini-decision-1 and low-confidence uncertain block (conf < 0.72, p >= 0.35) is kept
+    const isoHome = path.join(tmpDir, "iso-cascade");
+    fs.mkdirSync(isoHome, { recursive: true });
+    const ptModels = [];
+    const lowConfOut = await handlePostToolUseAsync(
+      { toolCall: { name: "run_command" }, result: raw },
+      {
+        HOME: isoHome,
+        GEMINI_HOME: path.join(isoHome, ".gemini"),
+        PI_CODING_AGENT_DIR: path.join(isoHome, ".omp", "agent"),
+        AGY_POSTTOOL_DECISION_FILTER: "on",
+        AGY_POSTTOOL_SPILL_DIR: tmpDir,
+        GEMINI_API_KEY: "dummy-key",
+      },
+      {
+        homeDir: isoHome,
+        fetchFn: async (_url, init) => {
+          const b = JSON.parse(init.body);
+          ptModels.push(b.model);
+          if (b.model === "gemini-decision-2") {
+            return { ok: false, status: 429, text: async () => "quota" };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ answers: { keep_b10: { type: "noul", noul: 0.42, confidence: 0.58 } } }),
+          };
+        },
+      },
+    );
+    assert.deepEqual(ptModels, ["gemini-decision-2", "gemini-decision-1"]);
+    assert.match(lowConfOut.overwriteResult, /uncertain/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

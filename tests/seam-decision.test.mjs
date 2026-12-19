@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { handleDispatchAsync, handleStop } from "../scripts/herdr-compact-hook.mjs";
+import {
+  extractPreCheckpointContext,
+  handleDispatchAsync,
+  handleStop,
+  rescuePreCheckpointConstraints,
+} from "../scripts/herdr-compact-hook.mjs";
 import {
   evaluateSeamDecision,
   extractRecentSeamTail,
@@ -289,6 +294,67 @@ test("handleDispatchAsync holds mid-debug seams, approves clean seams, and fails
     const cfgEnv = { GEMINI_HOME: geminiHome, HOME: tmp, CUSTOM_SEAM_KEY: "dummy-seam-key" };
     assert.equal(resolveSeamDecisionEnabled(cfgEnv, { homeDir: tmp }), true);
     assert.equal(resolveSeamThreshold(cfgEnv, { homeDir: tmp }), 0.88);
+
+    // 7. v2.14.0: 429 on gemini-decision-2 cascades automatically to gemini-decision-1
+    const modelsTried = [];
+    const cascaded = await evaluateSeamDecision(tpath, cfgEnv, {
+      homeDir: tmp,
+      fetchFn: async (_url, init) => {
+        const b = JSON.parse(init.body);
+        modelsTried.push(b.model);
+        if (b.model === "gemini-decision-2") {
+          return { ok: false, status: 429, text: async () => "quota" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              answers: {
+                clean_seam: { type: "noul", noul: 0.92, confidence: 0.92 },
+                compaction_urgency: { type: "score", score: 2.5, confidence: 0.85 },
+                active_phase: { type: "choice", choice: "verified_milestone", confidence: 0.9 },
+              },
+            }),
+        };
+      },
+    });
+    assert.deepEqual(modelsTried, ["gemini-decision-2", "gemini-decision-1"]);
+    assert.equal(cascaded.ok, true);
+    assert.equal(cascaded.model, "gemini-decision-1");
+    assert.equal(cascaded.fallbackFrom, "gemini-decision-2");
+
+    // 8. v2.14.0: rescuePreCheckpointConstraints recovers exact omitted bans, ports, and numeric limits
+    const rescued = rescuePreCheckpointConstraints(
+      [
+        {
+          role: "user",
+          text: "Never disable analytics MCP for demo-app. Keep timeout at 2200 ms on port 8765 and chmod 0600.",
+        },
+        { role: "assistant", text: "Routine status update without constraints." },
+      ],
+      "Summary: completed cleanup and verified tests.",
+    );
+    assert.ok(rescued.length >= 1);
+    assert.ok(rescued.some((r) => r.includes("8765") || r.includes("analytics")));
+    const alreadyCovered = rescuePreCheckpointConstraints(
+      [{ role: "user", text: "Keep timeout at 2200 ms on port 8765." }],
+      "Keep timeout at 2200 ms on port 8765.",
+    );
+    assert.equal(alreadyCovered.length, 0);
+
+    const rescueTp = path.join(tmp, "rescue-transcript.jsonl");
+    writeTranscript(rescueTp, [
+      {
+        type: "USER_INPUT",
+        step_index: 1,
+        content: "<USER_REQUEST>Never push to main directly. Keep worker cap at 4 workers.</USER_REQUEST>",
+      },
+      { type: "CHECKPOINT", step_index: 2, content: "Summary: updated docs." },
+    ]);
+    const preCtx = extractPreCheckpointContext(rescueTp, 2, tmp);
+    assert.ok(preCtx.rescuedConstraints.length >= 1);
+    assert.ok(preCtx.rescuedConstraints.some((r) => /4 workers|Never push/.test(r)));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

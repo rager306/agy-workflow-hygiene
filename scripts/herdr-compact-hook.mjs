@@ -38,6 +38,7 @@ import {
 import {
   evaluateSeamDecision,
   hasGeminiApiKey,
+  redactForDecision,
   resolveSeamDecisionEnabled,
   resolveSeamMinTokens,
   resolveSeamThreshold,
@@ -479,12 +480,82 @@ export function extractPinnedInvariants(cwd, maxBytes = MAX_INVARIANTS_BYTES) {
   return collected;
 }
 
+const RESCUE_BAN_RE =
+  /(?:\b(?:never|do\s+not|don't|must\s+not|forbidden|prohibit(?:ed)?)\b|(?:^|[^\p{L}])(?:никогда|нельзя|не\s+удаляй|не\s+трогай|не\s+отключай|не\s+добавляй|запрещено)(?:$|[^\p{L}]))/iu;
+const RESCUE_PAST_NEG_RE = /(?:не\s+запуска(?:ли?|ла|ло)|не\s+удаля(?:ли?|ла|ло))(?!\p{L})/iu;
+const RESCUE_MEASURE_RE =
+  /(?<![\p{L}\p{N}_])(?:\d+(?:[.,:]\d+)*(?=\s*(?:(?:ms|s|sec|min|h|hrs?|hours?|days?|KiB|MiB|GB|MB|K|tok|tokens?|workers?|jobs?|дн|сут|сек|мин|час|мс)(?!\p{L})|%))|port\s+\d{2,5}\b|0[0-7]{3}\b)/iu;
+const RESCUE_COMMITMENT_RE =
+  /(?:\b(?:must|always|strictly|keep|preserve|required?)\b|(?:^|[^\p{L}])(?:обязательно|строго|сохрани|оставь|только)(?:$|[^\p{L}]))/iu;
+const RESCUE_USER_REQ_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
+const RESCUE_META_RE = /<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>/gi;
+const RESCUE_CKPT_PREAMBLE_RE = /^#\s*Resuming from a compaction[^\n]*\n+(?:You are continuing work[^\n]*\n+)*/i;
+
+function rescueTerms(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_.:/-]+/gu, " ")
+    .split(/\s+/)
+    .map((w) => w.replace(/^[.:/-]+|[.:/-]+$/g, ""))
+    .filter((w) => w.length >= 4 || /^\d/.test(w));
+}
+
+/**
+ * Deterministically rescue exact bans, numeric limits/ports/modes, and user commitments
+ * from pre-checkpoint turns whenever the CHECKPOINT summary omitted them.
+ */
+export function rescuePreCheckpointConstraints(preTurns = [], checkpointText = "", opts = {}) {
+  const maxItems = Math.max(1, Math.min(8, Number(opts.maxItems ?? 4)));
+  const maxTotalChars = Math.max(120, Math.min(1000, Number(opts.maxTotalChars ?? 420)));
+  const ckpt = String(checkpointText || "");
+  const ckptWords = new Set(rescueTerms(ckpt));
+  const ckptHasBan = RESCUE_BAN_RE.test(ckpt);
+
+  const rescued = [];
+  const seen = new Set();
+  let usedChars = 0;
+
+  for (let i = preTurns.length - 1; i >= 0 && rescued.length < maxItems; i -= 1) {
+    const turn = preTurns[i];
+    if (!turn || (turn.role !== "user" && turn.role !== "assistant")) continue;
+    const rawText = redactForDecision(String(turn.text || ""));
+    for (const seg of rawText.split(/(?<=[.!?])\s+|\r?\n+/)) {
+      const line = seg.replace(/^[-*+]\s+/, "").trim();
+      if (line.length < 14 || line.length > 260 || /[?？]$/.test(line)) continue;
+      if (/^```|^\|.*\|$|^\s*\{/.test(line)) continue;
+      const isBan = RESCUE_BAN_RE.test(line) && !RESCUE_PAST_NEG_RE.test(line);
+      const hasMeasure = RESCUE_MEASURE_RE.test(line);
+      const isCommit = turn.role === "user" && RESCUE_COMMITMENT_RE.test(line);
+      if (!isBan && !hasMeasure && !isCommit) continue;
+
+      const words = rescueTerms(line);
+      if (words.length === 0) continue;
+      const numAnchors = words.filter((w) => /^\d/.test(w));
+      const allAnchorsCovered = numAnchors.every((a) => ckptWords.has(a));
+      const overlap = words.reduce((n, w) => n + (ckptWords.has(w) ? 1 : 0), 0);
+      const covered = (!isBan || ckptHasBan) && allAnchorsCovered && overlap >= Math.ceil(words.length * 0.55);
+      if (covered) continue;
+
+      const compact = line.length > 140 ? `${line.slice(0, 137).trimEnd()}...` : line;
+      const key = compact.toLowerCase();
+      if (seen.has(key)) continue;
+      if (usedChars + compact.length + 4 > maxTotalChars && rescued.length > 0) continue;
+      seen.add(key);
+      rescued.push(compact);
+      usedChars += compact.length + 4;
+      if (rescued.length >= maxItems) break;
+    }
+  }
+  return rescued;
+}
+
 /**
  * Scan a bounded tail of `transcriptPath` before `checkpointStep` to recover
- * recently edited file paths and the latest verification command outcome.
+ * recently edited file paths, latest verification outcome, and exact constraints
+ * omitted by the CHECKPOINT summary.
  */
 export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd = "") {
-  const empty = { editedFiles: [], recentReads: [], lastCheck: null };
+  const empty = { editedFiles: [], recentReads: [], lastCheck: null, rescuedConstraints: [] };
   if (!transcriptPath || !fs.existsSync(transcriptPath) || checkpointStep < 0) return empty;
   try {
     const st = fs.statSync(transcriptPath);
@@ -515,6 +586,8 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
     const editedSet = new Set();
     const readMap = new Map();
     const pendingCalls = [];
+    const preTurns = [];
+    let checkpointText = "";
     let lastCheck = null;
     const normWs = cwd ? path.resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "") : "";
     const normWsLower = normWs.toLowerCase();
@@ -535,7 +608,25 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
       }
       if (!ev || typeof ev !== "object") continue;
       const stepIdx = typeof ev.step_index === "number" ? ev.step_index : -1;
+      if (ev.type === "CHECKPOINT" && stepIdx === checkpointStep) {
+        checkpointText = String(ev.content || ev.summary || "").replace(RESCUE_CKPT_PREAMBLE_RE, "");
+        continue;
+      }
       if (stepIdx >= checkpointStep) continue;
+      if (ev.type === "CHECKPOINT") {
+        preTurns.length = 0;
+        continue;
+      }
+
+      if (ev.type === "USER_INPUT") {
+        const rawUser = String(ev.content ?? "");
+        const um = RESCUE_USER_REQ_RE.exec(rawUser);
+        const body = (um ? um[1] : rawUser.replace(RESCUE_META_RE, "")).trim();
+        if (body && body !== "/compact") preTurns.push({ role: "user", text: redactForDecision(body).slice(0, 1200) });
+      } else if (ev.type === "PLANNER_RESPONSE") {
+        const respText = String(ev.response ?? ev.content ?? "").trim();
+        if (respText) preTurns.push({ role: "assistant", text: redactForDecision(respText).slice(0, 1200) });
+      }
 
       if (ev.type === "PLANNER_RESPONSE" && Array.isArray(ev.tool_calls)) {
         pendingCalls.length = 0;
@@ -589,7 +680,8 @@ export function extractPreCheckpointContext(transcriptPath, checkpointStep, cwd 
 
     const editedFiles = [...editedSet].slice(-MAX_PRE_CKPT_FILES);
     const recentReads = [...readMap.values()].slice(-5);
-    return { editedFiles, recentReads, lastCheck };
+    const rescuedConstraints = rescuePreCheckpointConstraints(preTurns.slice(-24), checkpointText);
+    return { editedFiles, recentReads, lastCheck, rescuedConstraints };
   } catch {
     return empty;
   }
@@ -745,6 +837,10 @@ export function handlePreInvocation(payload, env = process.env) {
         invariants.length > 0
           ? ` Pinned invariants (do not violate): ${invariants.map((x) => `- ${x}`).join(" ")}`
           : "";
+      const rescuedPart =
+        Array.isArray(preCkpt.rescuedConstraints) && preCkpt.rescuedConstraints.length > 0
+          ? ` Rescued exact constraints (omitted by checkpoint): ${preCkpt.rescuedConstraints.map((x) => `- ${x}`).join(" ")}`
+          : "";
       const sysMsg =
         "[Post-Compaction State Ledger] Pre-checkpoint raw file reads and command outputs " +
         "were evicted by compaction. Re-read files before quoting exact lines, keys, or numeric scales. " +
@@ -753,7 +849,8 @@ export function handlePreInvocation(payload, env = process.env) {
         editedPart +
         readsPart +
         checkPart +
-        invPart;
+        invPart +
+        rescuedPart;
       // Omit `metadata` on systemMessage: agy >= 1.5.25 panics with Go protobuf
       // `type mismatch: cannot convert string to message` when `metadata.user_markdown` is set.
       injectSteps.push({

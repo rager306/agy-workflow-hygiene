@@ -2,6 +2,13 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.14.0] - 2026-12-19
+
+### Added
+- **Deterministic pre-checkpoint constraint rescue (`rescuePreCheckpointConstraints` in `scripts/herdr-compact-hook.mjs`):** Before emitting `[Post-Compaction State Ledger]`, scans the pre-checkpoint transcript window (no LLM calls) for explicit bans (`never`/`нельзя`/etc.), numeric limits/ports/modes, and user commitments omitted by the `CHECKPOINT` summary, appending up to 4 redacted exact constraints (`<= 420` chars) so critical rules and numbers survive compaction.
+- **`gemini-decision-2 -> gemini-decision-1` cascade on `404`/`429` (`scripts/seam-decision.mjs`, `scripts/post-tool-compress.mjs`):** Automatically retries once on `gemini-decision-1` within remaining deadline headroom when `gemini-decision-2` returns HTTP `404` or `429`.
+- **Spread-aware low-confidence survival guard (`scripts/post-tool-compress.mjs`):** Fail-safe keeps uncertain borderline middle blocks (`confidence < 0.72` and `p >= 0.35`, tagged `uncertain`) instead of dropping potentially actionable diagnostics.
+
 ## [2.13.0] - 2026-12-18
 
 ### Added
