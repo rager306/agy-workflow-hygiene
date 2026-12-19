@@ -2,6 +2,15 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.16.0] - 2026-12-19
+
+### Added
+- **Reactive Wakeup Polling Guard (`scripts/post-invocation-guard.mjs`):** Detects consecutive polling-only turns (`manage_task(Action="status")`, `call_mcp_tool` `index_status`/`agent_run_status`/`datalake_job_status`, and matching eager `mcp_*` status tools) even across varying task IDs, emitting ONE concise `R1` directive per polling episode at `>= 2` consecutive turns (`AGY_POLL_NUDGE_THRESHOLD`, kill-switch `AGY_POLL_GUARD=0|off`) without terminating or disrupting turns that batch real work alongside status checks.
+- **Ergonomic `--limit` and `--top` aliases in `token-audit` (`skills/token-audit/scripts/audit-sessions.mjs`):** Accepted alongside `--sessions` and `--max-sessions`.
+
+### Changed
+- **Code Health decomposition (`scripts/post-invocation-guard.mjs`, `scripts/media-gate.mjs`):** Extracted single-responsibility helpers for trajectory window parsing, streak detection, guard evaluation, and multimodal decision routing to eliminate deep nesting and high cyclomatic complexity.
+
 ## [2.15.0] - 2026-12-19
 
 ### Added

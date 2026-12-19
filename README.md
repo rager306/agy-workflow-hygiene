@@ -44,6 +44,7 @@ agy plugin install https://github.com/rager306/agy-workflow-hygiene
 | `AGY_POSTTOOL_MAX_CHARS` | `6000` | Character threshold above which `PostToolUse` folds oversized tool outputs (below Antigravity's `10,240`-byte offload cliff) and spills full logs under `PLUGIN_DATA/spills/`. |
 | `AGY_LOOP_GUARD` | `on` | Set to `0`/`off` to disable the `PostInvocation` loop circuit breaker. |
 | `AGY_LOOP_NUDGE_THRESHOLD` / `AGY_LOOP_TERMINATE_THRESHOLD` | `5` / `8` | Consecutive identical tool-call thresholds for 1-shot recovery nudge and automatic termination. |
+| `AGY_POLL_GUARD` / `AGY_POLL_NUDGE_THRESHOLD` | `on` / `2` | Detects consecutive status-polling-only turns (`manage_task(status)`, `index_status`, `agent_run_status`, `datalake_job_status`) and emits 1 concise `R1` reactive-wakeup nudge per episode (set `0`/`off` to disable; never terminates). |
 | `AGY_VERIFY_GATE` | `off` | Set to `1` (or create `.agy-verify-gate` in workspace root) to enable the bounded `PostInvocation` post-write verification gate (`max 1` nudge per edit epoch). |
 | `AGY_WORKFLOW_HYGIENE_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Overrides writable state/request directory for hooks. |
 | `AGY_WORKFLOW_HYGIENE_RTK` | `off` | Set to `1` (with opt-in `run-command-guard.mjs install`) to delegate safe non-chained commands to an existing `rtk` binary on `PATH`. |

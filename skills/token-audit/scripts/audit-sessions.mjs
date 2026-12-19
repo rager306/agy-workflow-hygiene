@@ -1513,6 +1513,14 @@ function toJsonSafe(val) {
   return val;
 }
 
+const SESSION_LIMIT_FLAGS = new Set(["--sessions", "--max-sessions", "--limit", "--top"]);
+
+function parseSessionLimitValue(flag, raw) {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid ${flag} value: ${raw}`);
+  return parsed === 0 ? Number.POSITIVE_INFINITY : parsed;
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     brainDir: null,
@@ -1538,11 +1546,9 @@ export function parseCliArgs(argv) {
     } else if (a === "--surface") {
       if (i + 1 >= argv.length) throw new Error("Missing value for --surface");
       opts.surface = argv[++i];
-    } else if (a === "--sessions" || a === "--max-sessions") {
+    } else if (SESSION_LIMIT_FLAGS.has(a)) {
       if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
-      const parsed = Number.parseInt(argv[++i], 10);
-      if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid ${a} value: ${argv[i]}`);
-      opts.sessions = parsed === 0 ? Number.POSITIVE_INFINITY : parsed;
+      opts.sessions = parseSessionLimitValue(a, argv[++i]);
     } else if (a === "--days") {
       if (i + 1 >= argv.length) throw new Error("Missing value for --days");
       const parsed = Number.parseFloat(argv[++i]);
@@ -1582,7 +1588,7 @@ if (isMain) {
   }
   if (opts?.help) {
     process.stdout.write(
-      "Usage: node audit-sessions.mjs [--sessions N] [--max-sessions N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
+      "Usage: node audit-sessions.mjs [--sessions|--max-sessions|--limit|--top N] [--days N] [--surface cli|ide|app|all] [--brain-dir PATH] [--conversation ID] [--root-only] [--json] [--no-skill-check] [--no-mcp-check]\n",
     );
     process.exitCode = 0;
   } else if (opts) {

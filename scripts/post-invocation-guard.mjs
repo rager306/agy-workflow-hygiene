@@ -3,11 +3,16 @@
  * Cross-platform Antigravity `PostInvocation` safety & bounded-autonomy guard:
  *   1. Loop Circuit Breaker (always on unless `AGY_LOOP_GUARD=0|off`):
  *      - Scans a bounded tail of `transcriptPath` since the last USER_INPUT/CHECKPOINT.
- *      - Detects consecutive identical single-tool call signatures (or failing calls).
+ *      - Detects consecutive identical tool-call signatures and identical alternating A<->B cycles.
  *      - At >= nudgeThreshold (default 5): injects ONE recovery directive per episode.
  *      - At >= terminateThreshold (default 8): emits `terminationBehavior: "terminate"`
  *        to halt runaway quota/file-clobber loops cleanly.
- *   2. Opt-in Bounded Post-Write Verification Gate (`AGY_VERIFY_GATE=1` or `.agy-verify-gate`):
+ *   2. Reactive Wakeup Polling Guard (always on unless `AGY_POLL_GUARD=0|off`):
+ *      - Detects consecutive polling-only turns (`manage_task(Action="status")`,
+ *        `index_status`, `agent_run_status`, `datalake_job_status`) even when task IDs vary.
+ *      - At >= pollNudgeThreshold (default 2): emits ONE concise R1 directive per polling
+ *        episode without terminating.
+ *   3. Opt-in Bounded Post-Write Verification Gate (`AGY_VERIFY_GATE=1` or `.agy-verify-gate`):
  *      - Root conversations only (skips subagents).
  *      - If source files were edited since the last USER_INPUT and the model stops
  *        (no pending tool calls) without running any test/lint/build command after
@@ -43,7 +48,11 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 export const DEFAULT_NUDGE_THRESHOLD = 5;
 export const DEFAULT_TERMINATE_THRESHOLD = 8;
+export const DEFAULT_POLL_NUDGE_THRESHOLD = 2;
 export const GUARD_TAIL_BYTES = 128 * 1024;
+
+const STATUS_POLL_MCP_TOOLS = new Set(["index_status", "agent_run_status", "datalake_job_status"]);
+const EAGER_STATUS_POLL_RE = /^mcp_.*(?:_index_status|_agent_run_status|_job_status)$/i;
 
 const SOURCE_CODE_EXTS = new Set([
   ".js",
@@ -89,46 +98,49 @@ function isEnabledEnv(val) {
   return s === "1" || s === "on" || s === "true" || s === "yes";
 }
 
+function readRawTailText(transcriptPath, maxBytes) {
+  const st = fs.statSync(transcriptPath);
+  if (!st.isFile() || st.size === 0) return "";
+  const readSize = Math.min(st.size, maxBytes);
+  const start = st.size - readSize;
+  const fd = fs.openSync(transcriptPath, "r");
+  const buf = Buffer.alloc(readSize);
+  let bytesRead = 0;
+  try {
+    while (bytesRead < readSize) {
+      const n = fs.readSync(fd, buf, bytesRead, readSize - bytesRead, start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const text = buf.subarray(0, bytesRead).toString("utf8");
+  if (start === 0) return stripBom(text);
+  const nl = text.indexOf("\n");
+  return nl >= 0 ? text.slice(nl + 1) : "";
+}
+
+function parseJsonlEvents(text) {
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") events.push(parsed);
+    } catch {
+      // skip partial/malformed line
+    }
+  }
+  return events;
+}
+
 function readTailEvents(transcriptPath, maxBytes = GUARD_TAIL_BYTES) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return [];
   try {
-    const st = fs.statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0) return [];
-    const readSize = Math.min(st.size, maxBytes);
-    const start = st.size - readSize;
-    const fd = fs.openSync(transcriptPath, "r");
-    const buf = Buffer.alloc(readSize);
-    let bytesRead = 0;
-    try {
-      while (bytesRead < readSize) {
-        const n = fs.readSync(fd, buf, bytesRead, readSize - bytesRead, start + bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-
-    let text = buf.subarray(0, bytesRead).toString("utf8");
-    if (start > 0) {
-      const nl = text.indexOf("\n");
-      text = nl >= 0 ? text.slice(nl + 1) : "";
-    } else {
-      text = stripBom(text);
-    }
-
-    const events = [];
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === "object") events.push(parsed);
-      } catch {
-        // skip partial/malformed line
-      }
-    }
-    return events;
+    const text = readRawTailText(transcriptPath, maxBytes);
+    return text ? parseJsonlEvents(text) : [];
   } catch {
     return [];
   }
@@ -146,14 +158,14 @@ function toolCallSignature(tc) {
   return `${name}:${digest}`;
 }
 
+function extractTargetPath(args) {
+  return String(args?.Path || args?.TargetFile || args?.path || "").trim();
+}
+
 function isSourceEditCall(tc) {
-  const name = String(tc?.name || "");
-  if (!EDIT_TOOLS.has(name)) return false;
-  const args = parseTranscriptToolArgs(tc);
-  const target = String(args?.Path || args?.TargetFile || args?.path || "").trim();
-  if (!target) return false;
-  const ext = path.extname(target).toLowerCase();
-  return SOURCE_CODE_EXTS.has(ext);
+  if (!EDIT_TOOLS.has(String(tc?.name || ""))) return false;
+  const target = extractTargetPath(parseTranscriptToolArgs(tc));
+  return Boolean(target && SOURCE_CODE_EXTS.has(path.extname(target).toLowerCase()));
 }
 
 function isVerifyCommandCall(tc) {
@@ -163,13 +175,33 @@ function isVerifyCommandCall(tc) {
   return Boolean(cmd && VERIFY_CMD_RE.test(cmd));
 }
 
-/**
- * Analyze the active turn window (since the latest USER_INPUT / CHECKPOINT) for:
- *   - trailing identical planner tool-call repeat streak
- *   - whether source files were edited without a subsequent verification command
- *   - whether the latest planner response has no pending tool calls (stopping)
- */
-export function analyzeRecentTrajectory(events) {
+export function getStatusPollingLabel(tc) {
+  const name = String(tc?.name || "").trim();
+  if (!name) return "";
+  if (name === "manage_task") {
+    const args = parseTranscriptToolArgs(tc);
+    const action = String(args?.Action || args?.action || "")
+      .trim()
+      .toLowerCase();
+    return action === "status" ? "manage_task(status)" : "";
+  }
+  if (name === "call_mcp_tool") {
+    const args = parseTranscriptToolArgs(tc);
+    const toolName = String(args?.ToolName || args?.toolName || "").trim();
+    return STATUS_POLL_MCP_TOOLS.has(toolName) ? `mcp:${toolName}` : "";
+  }
+  return EAGER_STATUS_POLL_RE.test(name) ? name : "";
+}
+
+export function isStatusPollingCall(tc) {
+  return Boolean(getStatusPollingLabel(tc));
+}
+
+export function isPollingOnlyTurn(calls) {
+  return Array.isArray(calls) && calls.length > 0 && calls.every(isStatusPollingCall);
+}
+
+function findActiveTurnWindow(events) {
   let startIdx = 0;
   let lastBoundaryStep = -1;
   for (let i = 0; i < events.length; i += 1) {
@@ -179,8 +211,23 @@ export function analyzeRecentTrajectory(events) {
       lastBoundaryStep = typeof ev.step_index === "number" ? ev.step_index : i;
     }
   }
+  return { startIdx, lastBoundaryStep };
+}
 
-  const plannerSignatures = [];
+function buildPlannerTurnRecord(stepIdx, calls) {
+  const sigs = calls.map(toolCallSignature).filter(Boolean);
+  const pollLabels = isPollingOnlyTurn(calls) ? [...new Set(calls.map(getStatusPollingLabel).filter(Boolean))] : [];
+  return {
+    stepIdx,
+    sig: sigs.join("|"),
+    label: calls.map((c) => String(c?.name || "?")).join("+"),
+    isPollingOnly: pollLabels.length > 0,
+    pollLabel: pollLabels.join("+"),
+  };
+}
+
+function extractPlannerWindow(events, startIdx) {
+  const plannerTurns = [];
   let lastSourceEditStep = -1;
   let lastVerifyStep = -1;
   let lastPlannerHasToolCalls = true;
@@ -194,93 +241,119 @@ export function analyzeRecentTrajectory(events) {
     const calls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
     lastPlannerHasToolCalls = calls.length > 0;
 
-    if (calls.length > 0) {
-      const sigs = calls.map(toolCallSignature).filter(Boolean);
-      const turnSig = sigs.length > 0 ? sigs.join("|") : "";
-      if (turnSig) {
-        plannerSignatures.push({
-          stepIdx,
-          sig: turnSig,
-          label: calls.map((c) => String(c?.name || "?")).join("+"),
-        });
-      }
-      for (const tc of calls) {
-        if (isSourceEditCall(tc)) lastSourceEditStep = stepIdx;
-        if (isVerifyCommandCall(tc)) lastVerifyStep = stepIdx;
-      }
-    } else {
-      plannerSignatures.length = 0;
+    if (calls.length === 0) {
+      plannerTurns.length = 0;
+      continue;
+    }
+
+    const record = buildPlannerTurnRecord(stepIdx, calls);
+    if (record.sig) plannerTurns.push(record);
+    for (const tc of calls) {
+      if (isSourceEditCall(tc)) lastSourceEditStep = stepIdx;
+      if (isVerifyCommandCall(tc)) lastVerifyStep = stepIdx;
     }
   }
 
+  return { plannerTurns, lastSourceEditStep, lastVerifyStep, lastPlannerHasToolCalls, lastPlannerStep };
+}
+
+function detectRepeatStreak(plannerTurns) {
+  if (plannerTurns.length === 0) {
+    return { repeatCount: 0, repeatSig: "", repeatLabel: "", streakStartStep: -1 };
+  }
+  const last = plannerTurns[plannerTurns.length - 1];
   let repeatCount = 0;
-  let repeatSig = "";
-  let repeatLabel = "";
-  let streakStartStep = -1;
-  if (plannerSignatures.length > 0) {
-    const last = plannerSignatures[plannerSignatures.length - 1];
-    repeatSig = last.sig;
-    repeatLabel = last.label;
-    streakStartStep = last.stepIdx;
-    for (let i = plannerSignatures.length - 1; i >= 0; i -= 1) {
-      if (plannerSignatures[i].sig === repeatSig) {
-        repeatCount += 1;
-        streakStartStep = plannerSignatures[i].stepIdx;
-      } else {
-        break;
-      }
-    }
+  let streakStartStep = last.stepIdx;
+  for (let i = plannerTurns.length - 1; i >= 0; i -= 1) {
+    if (plannerTurns[i].sig !== last.sig) break;
+    repeatCount += 1;
+    streakStartStep = plannerTurns[i].stepIdx;
+  }
+  return { repeatCount, repeatSig: last.sig, repeatLabel: last.label, streakStartStep };
+}
+
+function detectCycle2Streak(plannerTurns) {
+  const empty = { cycle2Count: 0, cycle2Sig: "", cycle2Label: "", cycle2StartStep: -1 };
+  if (plannerTurns.length < 4) return empty;
+  const b = plannerTurns[plannerTurns.length - 1];
+  const a = plannerTurns[plannerTurns.length - 2];
+  if (!a.sig || !b.sig || a.sig === b.sig) return empty;
+
+  let altLen = 0;
+  let startIdx = plannerTurns.length - 1;
+  for (let i = plannerTurns.length - 1; i >= 0; i -= 1) {
+    const expectedSig = (plannerTurns.length - 1 - i) % 2 === 0 ? b.sig : a.sig;
+    if (plannerTurns[i].sig !== expectedSig) break;
+    altLen += 1;
+    startIdx = i;
   }
 
-  let cycle2Count = 0;
-  let cycle2Sig = "";
-  let cycle2Label = "";
-  let cycle2StartStep = -1;
-  if (plannerSignatures.length >= 4) {
-    const b = plannerSignatures[plannerSignatures.length - 1];
-    const a = plannerSignatures[plannerSignatures.length - 2];
-    if (a.sig && b.sig && a.sig !== b.sig) {
-      let altLen = 0;
-      let startIdx = plannerSignatures.length - 1;
-      for (let i = plannerSignatures.length - 1; i >= 0; i -= 1) {
-        const expectedSig = (plannerSignatures.length - 1 - i) % 2 === 0 ? b.sig : a.sig;
-        if (plannerSignatures[i].sig === expectedSig) {
-          altLen += 1;
-          startIdx = i;
-        } else {
-          break;
-        }
-      }
-      cycle2Count = Math.floor(altLen / 2);
-      if (cycle2Count >= 2) {
-        cycle2StartStep = plannerSignatures[startIdx].stepIdx;
-        cycle2Sig = a.sig < b.sig ? `${a.sig}<->${b.sig}` : `${b.sig}<->${a.sig}`;
-        const first = plannerSignatures[startIdx];
-        const second = plannerSignatures[startIdx + 1];
-        cycle2Label = `${first.label} <-> ${second.label}`;
-      } else {
-        cycle2Count = 0;
-        cycle2StartStep = -1;
-      }
-    }
+  const cycle2Count = Math.floor(altLen / 2);
+  if (cycle2Count < 2) return empty;
+
+  const first = plannerTurns[startIdx];
+  const second = plannerTurns[startIdx + 1];
+  return {
+    cycle2Count,
+    cycle2Sig: a.sig < b.sig ? `${a.sig}<->${b.sig}` : `${b.sig}<->${a.sig}`,
+    cycle2Label: `${first.label} <-> ${second.label}`,
+    cycle2StartStep: first.stepIdx,
+  };
+}
+
+function detectPollingStreak(plannerTurns) {
+  if (plannerTurns.length === 0 || !plannerTurns[plannerTurns.length - 1].isPollingOnly) {
+    return { pollCount: 0, pollLabel: "", pollStartStep: -1 };
   }
+  let pollCount = 0;
+  let pollStartStep = -1;
+  const labels = new Set();
+  for (let i = plannerTurns.length - 1; i >= 0; i -= 1) {
+    const turn = plannerTurns[i];
+    if (!turn.isPollingOnly) break;
+    pollCount += 1;
+    pollStartStep = turn.stepIdx;
+    if (turn.pollLabel) labels.add(turn.pollLabel);
+  }
+  return { pollCount, pollLabel: [...labels].join(", "), pollStartStep };
+}
+
+/**
+ * Analyze the active turn window (since the latest USER_INPUT / CHECKPOINT) for:
+ *   - trailing identical planner tool-call repeat streak & A<->B cycle2 streak
+ *   - trailing consecutive status-polling-only turns (R1 reactive wakeup guard)
+ *   - whether source files were edited without a subsequent verification command
+ *   - whether the latest planner response has no pending tool calls (stopping)
+ */
+export function analyzeRecentTrajectory(events) {
+  const { startIdx, lastBoundaryStep } = findActiveTurnWindow(events);
+  const window = extractPlannerWindow(events, startIdx);
+  const repeat = detectRepeatStreak(window.plannerTurns);
+  const cycle2 = detectCycle2Streak(window.plannerTurns);
+  const polling = detectPollingStreak(window.plannerTurns);
 
   return {
     lastBoundaryStep,
-    lastPlannerStep,
-    lastPlannerHasToolCalls,
-    repeatCount,
-    repeatSig,
-    repeatLabel,
-    streakStartStep,
-    cycle2Count,
-    cycle2Sig,
-    cycle2Label,
-    cycle2StartStep,
-    lastSourceEditStep,
-    lastVerifyStep,
-    unverifiedSourceEdit: lastSourceEditStep >= 0 && lastSourceEditStep > lastVerifyStep,
+    lastPlannerStep: window.lastPlannerStep,
+    lastPlannerHasToolCalls: window.lastPlannerHasToolCalls,
+    ...repeat,
+    ...cycle2,
+    ...polling,
+    lastSourceEditStep: window.lastSourceEditStep,
+    lastVerifyStep: window.lastVerifyStep,
+    unverifiedSourceEdit: window.lastSourceEditStep >= 0 && window.lastSourceEditStep > window.lastVerifyStep,
   };
+}
+
+function hasWorkspaceVerifyMarker(ws) {
+  if (typeof ws !== "string") return false;
+  const trimmed = ws.trim();
+  if (!trimmed || isWslUncPath(trimmed)) return false;
+  try {
+    return fs.existsSync(path.join(trimmed, ".agy-verify-gate"));
+  } catch {
+    return false;
+  }
 }
 
 function isVerifyGateEnabled(payload, env) {
@@ -290,15 +363,7 @@ function isVerifyGateEnabled(payload, env) {
     ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
     ...(typeof payload?.cwd === "string" ? [payload.cwd] : []),
   ];
-  for (const ws of workspaces) {
-    if (typeof ws !== "string" || !ws.trim() || isWslUncPath(ws.trim())) continue;
-    try {
-      if (fs.existsSync(path.join(ws.trim(), ".agy-verify-gate"))) return true;
-    } catch {
-      // ignore unreadable probe
-    }
-  }
-  return false;
+  return workspaces.some(hasWorkspaceVerifyMarker);
 }
 
 function loadGuardState(stateDir, convId) {
@@ -318,6 +383,114 @@ function saveGuardState(stateDir, convId, state) {
   }
 }
 
+function buildSystemInject(message, terminationBehavior) {
+  const result = { injectSteps: [{ systemMessage: { systemMessage: message } }] };
+  if (terminationBehavior) result.terminationBehavior = terminationBehavior;
+  return result;
+}
+
+function evaluateRepeatLoop(traj, state, stateDir, convId, nudgeAt, terminateAt) {
+  if (traj.repeatCount <= 0 || !traj.repeatSig) return null;
+  const episodeKey = `${traj.streakStartStep}:${traj.repeatSig}`;
+
+  if (traj.repeatCount >= terminateAt && state.last_terminated_episode !== episodeKey) {
+    state.last_terminated_episode = episodeKey;
+    state.last_nudged_episode = episodeKey;
+    saveGuardState(stateDir, convId, state);
+    return buildSystemInject(
+      `[Loop Circuit Breaker] Stopped execution after ${traj.repeatCount} identical consecutive ` +
+        `\`${traj.repeatLabel}\` tool calls (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`,
+      "terminate",
+    );
+  }
+
+  if (traj.repeatCount >= nudgeAt && state.last_nudged_episode !== episodeKey) {
+    state.last_nudged_episode = episodeKey;
+    saveGuardState(stateDir, convId, state);
+    return buildSystemInject(
+      `[Loop Circuit Breaker] Detected ${traj.repeatCount} identical consecutive \`${traj.repeatLabel}\` calls. ` +
+        `Stop repeating the same call; re-read the target file or error output and switch strategy (auto-terminates at ${terminateAt}).`,
+    );
+  }
+  return null;
+}
+
+function evaluateCycle2Loop(traj, state, stateDir, convId, nudgeAt, terminateAt) {
+  const cycleNudgeAt = Math.max(3, Math.ceil(nudgeAt / 2));
+  const cycleTerminateAt = Math.max(cycleNudgeAt + 1, Math.ceil(terminateAt / 2));
+  if (traj.cycle2Count < cycleNudgeAt || !traj.cycle2Sig) return null;
+
+  const cycleKey = `cycle2:${traj.cycle2StartStep}:${traj.cycle2Sig}`;
+  if (traj.cycle2Count >= cycleTerminateAt && state.last_terminated_episode !== cycleKey) {
+    state.last_terminated_episode = cycleKey;
+    state.last_nudged_episode = cycleKey;
+    saveGuardState(stateDir, convId, state);
+    return buildSystemInject(
+      `[Loop Circuit Breaker] Stopped execution after ${traj.cycle2Count} identical alternating ` +
+        `\`${traj.cycle2Label}\` cycles (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`,
+      "terminate",
+    );
+  }
+
+  if (state.last_nudged_episode !== cycleKey) {
+    state.last_nudged_episode = cycleKey;
+    saveGuardState(stateDir, convId, state);
+    return buildSystemInject(
+      `[Loop Circuit Breaker] Detected ${traj.cycle2Count} identical alternating \`${traj.cycle2Label}\` cycles. ` +
+        `Stop ping-ponging between the same two calls; diagnose all reported errors and switch strategy (auto-terminates at ${cycleTerminateAt} cycles).`,
+    );
+  }
+  return null;
+}
+
+function evaluateLoopBreaker(traj, state, stateDir, convId, env) {
+  if (isDisabledEnv(env.AGY_LOOP_GUARD)) return null;
+  const nudgeAt = parsePositiveInt(env.AGY_LOOP_NUDGE_THRESHOLD, DEFAULT_NUDGE_THRESHOLD, 2);
+  const terminateAt = Math.max(
+    nudgeAt + 1,
+    parsePositiveInt(env.AGY_LOOP_TERMINATE_THRESHOLD, DEFAULT_TERMINATE_THRESHOLD, 3),
+  );
+  return (
+    evaluateRepeatLoop(traj, state, stateDir, convId, nudgeAt, terminateAt) ??
+    evaluateCycle2Loop(traj, state, stateDir, convId, nudgeAt, terminateAt)
+  );
+}
+
+function evaluatePollingGuard(traj, state, stateDir, convId, env) {
+  if (isDisabledEnv(env.AGY_POLL_GUARD)) return null;
+  const pollNudgeAt = parsePositiveInt(env.AGY_POLL_NUDGE_THRESHOLD, DEFAULT_POLL_NUDGE_THRESHOLD, 2);
+  if (traj.pollCount < pollNudgeAt || traj.pollStartStep < 0) return null;
+
+  const pollKey = `poll:${traj.pollStartStep}`;
+  if (state.last_poll_nudged_episode === pollKey) return null;
+  state.last_poll_nudged_episode = pollKey;
+  saveGuardState(stateDir, convId, state);
+  return buildSystemInject(
+    `[Reactive Wakeup Guard] Detected ${traj.pollCount} consecutive status-polling turns (\`${traj.pollLabel}\`). ` +
+      "Stop polling background tasks or async indexers (R1); continue independent work or end your turn cleanly and wait for reactive wakeup.",
+  );
+}
+
+function shouldRunVerifyGate(payload, tpath, traj, env) {
+  if (traj.lastPlannerHasToolCalls || !traj.unverifiedSourceEdit) return false;
+  if (isSubagentPayload(payload) || isSubagentTranscript(tpath)) return false;
+  return isVerifyGateEnabled(payload, env);
+}
+
+function evaluateVerifyGate(payload, tpath, traj, state, stateDir, convId, env) {
+  if (!shouldRunVerifyGate(payload, tpath, traj, env)) return null;
+  const editEpochKey = String(traj.lastSourceEditStep);
+  if (state.last_verify_nudge_epoch === editEpochKey) return null;
+
+  state.last_verify_nudge_epoch = editEpochKey;
+  saveGuardState(stateDir, convId, state);
+  return buildSystemInject(
+    "[Verification Gate] Source files were edited without a subsequent test, lint, or typecheck run. " +
+      "Run the relevant project check before concluding, or explain explicitly why verification cannot run here.",
+    "force_continue",
+  );
+}
+
 export function handlePostInvocation(payload, env = process.env) {
   const convId = String(payload?.conversationId || resolveSharedSessionId(payload) || "").trim();
   const tpath = String(payload?.transcriptPath || "").trim();
@@ -329,130 +502,13 @@ export function handlePostInvocation(payload, env = process.env) {
 
   const { stateDir } = resolveDataDirs(env);
   const state = loadGuardState(stateDir, convId);
-  let stateDirty = false;
 
-  // 1. Loop Circuit Breaker (runs for root and subagents alike to stop runaway loops)
-  if (!isDisabledEnv(env.AGY_LOOP_GUARD)) {
-    const nudgeAt = parsePositiveInt(env.AGY_LOOP_NUDGE_THRESHOLD, DEFAULT_NUDGE_THRESHOLD, 2);
-    const terminateAt = Math.max(
-      nudgeAt + 1,
-      parsePositiveInt(env.AGY_LOOP_TERMINATE_THRESHOLD, DEFAULT_TERMINATE_THRESHOLD, 3),
-    );
-
-    if (traj.repeatCount > 0 && traj.repeatSig) {
-      const episodeKey = `${traj.streakStartStep}:${traj.repeatSig}`;
-
-      if (traj.repeatCount >= terminateAt && state.last_terminated_episode !== episodeKey) {
-        state.last_terminated_episode = episodeKey;
-        state.last_nudged_episode = episodeKey;
-        saveGuardState(stateDir, convId, state);
-        const sysMsg =
-          `[Loop Circuit Breaker] Stopped execution after ${traj.repeatCount} identical consecutive ` +
-          `\`${traj.repeatLabel}\` tool calls (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: sysMsg,
-              },
-            },
-          ],
-          terminationBehavior: "terminate",
-        };
-      }
-
-      if (traj.repeatCount >= nudgeAt && state.last_nudged_episode !== episodeKey) {
-        state.last_nudged_episode = episodeKey;
-        saveGuardState(stateDir, convId, state);
-        const sysMsg =
-          `[Loop Circuit Breaker] Detected ${traj.repeatCount} identical consecutive \`${traj.repeatLabel}\` calls. ` +
-          `Stop repeating the same call; re-read the target file or error output and switch strategy (auto-terminates at ${terminateAt}).`;
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: sysMsg,
-              },
-            },
-          ],
-        };
-      }
-    }
-
-    const cycleNudgeAt = Math.max(3, Math.ceil(nudgeAt / 2));
-    const cycleTerminateAt = Math.max(cycleNudgeAt + 1, Math.ceil(terminateAt / 2));
-    if (traj.cycle2Count >= cycleNudgeAt && traj.cycle2Sig) {
-      const cycleKey = `cycle2:${traj.cycle2StartStep}:${traj.cycle2Sig}`;
-
-      if (traj.cycle2Count >= cycleTerminateAt && state.last_terminated_episode !== cycleKey) {
-        state.last_terminated_episode = cycleKey;
-        state.last_nudged_episode = cycleKey;
-        saveGuardState(stateDir, convId, state);
-        const sysMsg =
-          `[Loop Circuit Breaker] Stopped execution after ${traj.cycle2Count} identical alternating ` +
-          `\`${traj.cycle2Label}\` cycles (workflow-hygiene@${PLUGIN_VERSION}). Inspect the root cause before retrying.`;
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: sysMsg,
-              },
-            },
-          ],
-          terminationBehavior: "terminate",
-        };
-      }
-
-      if (state.last_nudged_episode !== cycleKey) {
-        state.last_nudged_episode = cycleKey;
-        saveGuardState(stateDir, convId, state);
-        const sysMsg =
-          `[Loop Circuit Breaker] Detected ${traj.cycle2Count} identical alternating \`${traj.cycle2Label}\` cycles. ` +
-          `Stop ping-ponging between the same two calls; diagnose all reported errors and switch strategy (auto-terminates at ${cycleTerminateAt} cycles).`;
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: sysMsg,
-              },
-            },
-          ],
-        };
-      }
-    }
-  }
-
-  // 2. Opt-in Bounded Post-Write Verification Gate (root sessions only, max 1 nudge per edit epoch)
-  if (
-    !isSubagentPayload(payload) &&
-    !isSubagentTranscript(tpath) &&
-    !traj.lastPlannerHasToolCalls &&
-    traj.unverifiedSourceEdit &&
-    isVerifyGateEnabled(payload, env)
-  ) {
-    const editEpochKey = String(traj.lastSourceEditStep);
-    if (state.last_verify_nudge_epoch !== editEpochKey) {
-      state.last_verify_nudge_epoch = editEpochKey;
-      stateDirty = true;
-      saveGuardState(stateDir, convId, state);
-      const sysMsg =
-        "[Verification Gate] Source files were edited without a subsequent test, lint, or typecheck run. " +
-        "Run the relevant project check before concluding, or explain explicitly why verification cannot run here.";
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: sysMsg,
-            },
-          },
-        ],
-        terminationBehavior: "force_continue",
-      };
-    }
-  }
-
-  if (stateDirty) saveGuardState(stateDir, convId, state);
-  return {};
+  return (
+    evaluateLoopBreaker(traj, state, stateDir, convId, env) ??
+    evaluatePollingGuard(traj, state, stateDir, convId, env) ??
+    evaluateVerifyGate(payload, tpath, traj, state, stateDir, convId, env) ??
+    {}
+  );
 }
 
 export async function runCli() {

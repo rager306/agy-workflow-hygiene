@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { analyzeRecentTrajectory, handlePostInvocation } from "../scripts/post-invocation-guard.mjs";
+import {
+  analyzeRecentTrajectory,
+  handlePostInvocation,
+  isPollingOnlyTurn,
+  isStatusPollingCall,
+} from "../scripts/post-invocation-guard.mjs";
 
 function writeJsonl(filePath, rows) {
   fs.writeFileSync(filePath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
@@ -286,6 +291,97 @@ test("PostInvocation opt-in verification gate nudges at most once per edit epoch
       { type: "PLANNER_RESPONSE", step_index: 4, response: "Passed" },
     ];
     assert.equal(analyzeRecentTrajectory(liveVerifiedEdit).unverifiedSourceEdit, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PostInvocation reactive polling guard nudges once at 2x consecutive status-polling turns across varying task IDs", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-poll-guard-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+    const payload = { conversationId: "conv-poll-1", transcriptPath: tpath };
+
+    assert.equal(isStatusPollingCall({ name: "manage_task", args: { Action: '"status"', TaskId: '"t1"' } }), true);
+    assert.equal(isStatusPollingCall({ name: "manage_task", args: { Action: '"kill"', TaskId: '"t1"' } }), false);
+    assert.equal(
+      isStatusPollingCall({
+        name: "call_mcp_tool",
+        args: { ServerName: '"codebase-memory-mcp"', ToolName: '"index_status"' },
+      }),
+      true,
+    );
+    assert.equal(isStatusPollingCall({ name: "mcp_codebase_index_status", args: {} }), true);
+    assert.equal(
+      isPollingOnlyTurn([
+        { name: "manage_task", args: { Action: '"status"', TaskId: '"t1"' } },
+        { name: "read_file", args: { Path: '"/repo/a.mjs"' } },
+      ]),
+      false,
+    );
+
+    const onePoll = [
+      { type: "USER_INPUT", step_index: 1, content: "check work" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"task-1"' } }],
+      },
+    ];
+    writeJsonl(tpath, onePoll);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    const twoPolls = [
+      ...onePoll,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: '"task-2"' } }],
+      },
+    ];
+    writeJsonl(tpath, twoPolls);
+    const nudge = handlePostInvocation(payload, env);
+    assert.equal(nudge.terminationBehavior, undefined);
+    assert.equal(nudge.injectSteps?.length, 1);
+    assert.equal(nudge.injectSteps[0].systemMessage.metadata, undefined);
+    assert.match(nudge.injectSteps[0].systemMessage.systemMessage, /Reactive Wakeup Guard/);
+    assert.match(nudge.injectSteps[0].systemMessage.systemMessage, /2 consecutive status-polling turns/);
+
+    const threePolls = [
+      ...twoPolls,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 6,
+        tool_calls: [
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: '"codebase-memory-mcp"', ToolName: '"index_status"' },
+          },
+        ],
+      },
+    ];
+    writeJsonl(tpath, threePolls);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    const mixedWork = [
+      ...threePolls,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 8,
+        tool_calls: [
+          { name: "manage_task", args: { Action: '"status"', TaskId: '"task-3"' } },
+          { name: "read_file", args: { Path: '"/repo/a.mjs"' } },
+        ],
+      },
+    ];
+    assert.equal(analyzeRecentTrajectory(mixedWork).pollCount, 0);
+
+    assert.deepEqual(
+      handlePostInvocation({ ...payload, conversationId: "conv-poll-off" }, { ...env, AGY_POLL_GUARD: "0" }),
+      {},
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

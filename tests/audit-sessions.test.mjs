@@ -1001,6 +1001,8 @@ test("v2.10.0: --surface ide falls back to Desktop 2.0 app brain, findTranscript
     assert.equal(metaTrunc.totalMatched, 2);
     assert.equal(metaTrunc.truncated, true);
     assert.equal(parseCliArgs(["--max-sessions", "0"]).sessions, Number.POSITIVE_INFINITY);
+    assert.equal(parseCliArgs(["--limit", "5"]).sessions, 5);
+    assert.equal(parseCliArgs(["--top", "8"]).sessions, 8);
     assert.equal(parseCliArgs(["--days", "7"]).sessions, 5_000);
 
     const allMeta = findTranscriptsWithMeta({ homeDir: tmp, env: {}, surface: "all", sessions: 0 });
