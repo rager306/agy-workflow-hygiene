@@ -2,6 +2,14 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.18.0] - 2026-12-20
+
+### Changed
+- **Code Health decomposition of `host-compat`, `post-tool-compress`, and `agy-doctor`:**
+  - Split `scripts/host-compat.mjs` into focused zero-dep ESM modules (`scripts/host-io.mjs`, `scripts/host-discovery.mjs`, `scripts/host-decision-config.mjs`) with a compatibility re-export barrel preserving all 28 named exports.
+  - Split `scripts/post-tool-compress.mjs` into `scripts/compress-formats.mjs`, `scripts/compress-decision.mjs`, and thin hook entrypoint `scripts/post-tool-compress.mjs` preserving all 18 named exports and the `hooks.json` loader contract.
+  - Split `skills/agy-doctor/scripts/doctor.mjs` into `skills/agy-doctor/scripts/doctor-checks-core.mjs`, `skills/agy-doctor/scripts/doctor-checks-runtime.mjs`, and thin CLI entrypoint `skills/agy-doctor/scripts/doctor.mjs` preserving all 13 named exports and CLI flags.
+
 ## [2.17.0] - 2026-12-20
 
 ### Changed
