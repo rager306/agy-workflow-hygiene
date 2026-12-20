@@ -2,6 +2,15 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.17.0] - 2026-12-20
+
+### Changed
+- **Code Health decomposition of `token-audit` (`skills/token-audit/scripts/`):** Split the 1,627-line `audit-sessions.mjs` monolith into focused zero-dep ESM modules (`audit-env.mjs`, `audit-transcript.mjs`, `audit-report.mjs`, and thin CLI entrypoint `audit-sessions.mjs`) while preserving 100% of public named exports and CLI flags.
+- **Code Health decomposition of `herdr-compact-hook` (`scripts/`):** Split the 1,387-line `herdr-compact-hook.mjs` monolith into focused zero-dep ESM modules (`herdr-metrics.mjs`, `herdr-ledger.mjs`, `herdr-dispatch.mjs`, and thin orchestrator `herdr-compact-hook.mjs`) while preserving all named exports and the `hooks.json` loader contract.
+
+### Documentation
+- Documented `--limit N` and `--top N` session-cap aliases in `skills/token-audit/SKILL.md`.
+
 ## [2.16.0] - 2026-12-19
 
 ### Added

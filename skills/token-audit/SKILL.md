@@ -24,7 +24,7 @@ Run the bundled cross-platform script against local Antigravity transcripts to m
    ```
 
    Optional flags:
-   - `--sessions N` / `--max-sessions N`: number of most recent conversations to analyze (default `10`, or `5000` when `--days` is set; pass `0` for unlimited). Truncated scans print a `truncated` banner.
+   - `--sessions N` / `--max-sessions N` / `--limit N` / `--top N`: number of most recent conversations to analyze (default `10`, or `5000` when `--days` is set; pass `0` for unlimited). Truncated scans print a `truncated` banner.
    - `--days N`: restrict scan to transcripts modified within the last `N` days (e.g. `--days 7`).
    - `--surface cli|ide|app|all`: restrict scan to a specific Antigravity surface (default `all`; `--surface ide` falls back to Desktop 2.0 `antigravity/brain` when `antigravity-ide/brain` is empty/absent).
    - `--brain-dir PATH`: override transcript root explicitly.
