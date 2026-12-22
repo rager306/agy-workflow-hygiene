@@ -49,10 +49,14 @@ const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 export const DEFAULT_NUDGE_THRESHOLD = 5;
 export const DEFAULT_TERMINATE_THRESHOLD = 8;
 export const DEFAULT_POLL_NUDGE_THRESHOLD = 2;
+export const DEFAULT_PLAN_MODE_CACHE_THRESHOLD = 150_000;
+export const DEFAULT_CODESCENE_POLL_THRESHOLD = 3;
 export const GUARD_TAIL_BYTES = 128 * 1024;
 
 const STATUS_POLL_MCP_TOOLS = new Set(["index_status", "agent_run_status", "datalake_job_status"]);
 const EAGER_STATUS_POLL_RE = /^mcp_.*(?:_index_status|_agent_run_status|_job_status)$/i;
+const CODESCENE_POLL_TOOLS = new Set(["code_health_score", "code_health_review"]);
+const GIT_COMMIT_BOUNDARY_RE = /\bgit(?:\s+-C\s+\S+)?\s+(?:add|commit)\b/i;
 
 const SOURCE_CODE_EXTS = new Set([
   ".js",
@@ -201,6 +205,37 @@ export function isPollingOnlyTurn(calls) {
   return Array.isArray(calls) && calls.length > 0 && calls.every(isStatusPollingCall);
 }
 
+function isLazyCodeScenePollCall(tc) {
+  const args = parseTranscriptToolArgs(tc);
+  const srv = String(args?.ServerName || args?.serverName || "").trim();
+  const tool = String(args?.ToolName || args?.toolName || "").trim();
+  return srv === "codescene" && CODESCENE_POLL_TOOLS.has(tool);
+}
+
+function isEagerCodeScenePollName(name) {
+  return name === "mcp_codescene_code_health_score" || name === "mcp_codescene_code_health_review";
+}
+
+export function isCodeSceneMidEditPollCall(tc) {
+  const name = String(tc?.name || "").trim();
+  if (name === "call_mcp_tool") return isLazyCodeScenePollCall(tc);
+  return isEagerCodeScenePollName(name);
+}
+
+function isCommitBoundaryCommand(tc) {
+  if (String(tc?.name || "") !== "run_command") return false;
+  const args = parseTranscriptToolArgs(tc);
+  return GIT_COMMIT_BOUNDARY_RE.test(String(args?.CommandLine || args?.command || ""));
+}
+
+function hasEnterPlanModeCall(calls) {
+  return calls.some((tc) => String(tc?.name || "").trim() === "enter_plan_mode");
+}
+
+function extractActiveTokens(ev) {
+  return Number(ev?.input_tokens || 0) + Number(ev?.cache_read_tokens || 0);
+}
+
 function findActiveTurnWindow(events) {
   let startIdx = 0;
   let lastBoundaryStep = -1;
@@ -226,35 +261,64 @@ function buildPlannerTurnRecord(stepIdx, calls) {
   };
 }
 
+function recordCodeSceneCall(tc, stepIdx, state) {
+  if (isCommitBoundaryCommand(tc)) {
+    state.codesceneMidEditPolls = 0;
+    state.codescenePollStartStep = -1;
+    return;
+  }
+  if (!isCodeSceneMidEditPollCall(tc)) return;
+  if (state.codescenePollStartStep < 0) state.codescenePollStartStep = stepIdx;
+  state.codesceneMidEditPolls += 1;
+}
+
+function recordToolCallTracking(tc, stepIdx, state) {
+  if (isSourceEditCall(tc)) state.lastSourceEditStep = stepIdx;
+  if (isVerifyCommandCall(tc)) state.lastVerifyStep = stepIdx;
+  recordCodeSceneCall(tc, stepIdx, state);
+}
+
+function updateWindowTracking(calls, stepIdx, ev, state) {
+  const isLatestPlanMode = hasEnterPlanModeCall(calls);
+  state.latestPlanModeStep = isLatestPlanMode ? stepIdx : -1;
+  state.latestPlanModeTokens = isLatestPlanMode ? extractActiveTokens(ev) : 0;
+  for (const tc of calls) recordToolCallTracking(tc, stepIdx, state);
+}
+
 function extractPlannerWindow(events, startIdx) {
-  const plannerTurns = [];
-  let lastSourceEditStep = -1;
-  let lastVerifyStep = -1;
-  let lastPlannerHasToolCalls = true;
-  let lastPlannerStep = -1;
+  const state = {
+    plannerTurns: [],
+    lastSourceEditStep: -1,
+    lastVerifyStep: -1,
+    lastPlannerHasToolCalls: true,
+    lastPlannerStep: -1,
+    latestPlanModeStep: -1,
+    latestPlanModeTokens: 0,
+    codesceneMidEditPolls: 0,
+    codescenePollStartStep: -1,
+  };
 
   for (let i = startIdx; i < events.length; i += 1) {
     const ev = events[i];
     if (ev?.type !== "PLANNER_RESPONSE") continue;
     const stepIdx = typeof ev.step_index === "number" ? ev.step_index : i;
-    lastPlannerStep = stepIdx;
+    state.lastPlannerStep = stepIdx;
     const calls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
-    lastPlannerHasToolCalls = calls.length > 0;
+    state.lastPlannerHasToolCalls = calls.length > 0;
 
     if (calls.length === 0) {
-      plannerTurns.length = 0;
+      state.plannerTurns.length = 0;
+      state.latestPlanModeStep = -1;
+      state.latestPlanModeTokens = 0;
       continue;
     }
 
     const record = buildPlannerTurnRecord(stepIdx, calls);
-    if (record.sig) plannerTurns.push(record);
-    for (const tc of calls) {
-      if (isSourceEditCall(tc)) lastSourceEditStep = stepIdx;
-      if (isVerifyCommandCall(tc)) lastVerifyStep = stepIdx;
-    }
+    if (record.sig) state.plannerTurns.push(record);
+    updateWindowTracking(calls, stepIdx, ev, state);
   }
 
-  return { plannerTurns, lastSourceEditStep, lastVerifyStep, lastPlannerHasToolCalls, lastPlannerStep };
+  return state;
 }
 
 function detectRepeatStreak(plannerTurns) {
@@ -342,6 +406,10 @@ export function analyzeRecentTrajectory(events) {
     lastSourceEditStep: window.lastSourceEditStep,
     lastVerifyStep: window.lastVerifyStep,
     unverifiedSourceEdit: window.lastSourceEditStep >= 0 && window.lastSourceEditStep > window.lastVerifyStep,
+    latestPlanModeStep: window.latestPlanModeStep,
+    latestPlanModeTokens: window.latestPlanModeTokens,
+    codesceneMidEditPolls: window.codesceneMidEditPolls,
+    codescenePollStartStep: window.codescenePollStartStep,
   };
 }
 
@@ -491,6 +559,39 @@ function evaluateVerifyGate(payload, tpath, traj, state, stateDir, convId, env) 
   );
 }
 
+function persistGuardFlag(guardCtx, field, value) {
+  guardCtx.state[field] = value;
+  saveGuardState(guardCtx.stateDir, guardCtx.convId, guardCtx.state);
+}
+
+function evaluatePlanModeGuard(traj, guardCtx, env) {
+  if (isDisabledEnv(env.AGY_PLAN_MODE_GUARD) || traj.latestPlanModeStep < 0) return null;
+  const threshold = parsePositiveInt(env.AGY_PLAN_MODE_CACHE_THRESHOLD, DEFAULT_PLAN_MODE_CACHE_THRESHOLD, 10_000);
+  if (traj.latestPlanModeTokens < threshold) return null;
+
+  const key = `plan:${traj.latestPlanModeStep}`;
+  if (guardCtx.state.last_plan_mode_nudged === key) return null;
+  persistGuardFlag(guardCtx, "last_plan_mode_nudged", key);
+  return buildSystemInject(
+    `[Cache-Warmth Guard] \`enter_plan_mode\` triggered at ~${Math.round(traj.latestPlanModeTokens / 1000)}K active tokens. ` +
+      "Mode switches invalidate cached prompt prefixes (R8); prefer inline planning or `/ce-plan` in high-context sessions.",
+  );
+}
+
+function evaluateCodeScenePollGuard(traj, guardCtx, env) {
+  if (isDisabledEnv(env.AGY_CODESCENE_POLL_GUARD) || traj.codescenePollStartStep < 0) return null;
+  const threshold = parsePositiveInt(env.AGY_CODESCENE_POLL_THRESHOLD, DEFAULT_CODESCENE_POLL_THRESHOLD, 2);
+  if (traj.codesceneMidEditPolls < threshold) return null;
+
+  const key = `cs:${traj.codescenePollStartStep}`;
+  if (guardCtx.state.last_codescene_nudged === key) return null;
+  persistGuardFlag(guardCtx, "last_codescene_nudged", key);
+  return buildSystemInject(
+    `[CodeHealth Boundary Guard] Detected ${traj.codesceneMidEditPolls} mid-wave \`codescene\` calls without a commit boundary. ` +
+      "Use fast local `repowise get_health` for iterative triage and reserve `codescene` safeguards for commit/PR boundaries.",
+  );
+}
+
 export function handlePostInvocation(payload, env = process.env) {
   const convId = String(payload?.conversationId || resolveSharedSessionId(payload) || "").trim();
   const tpath = String(payload?.transcriptPath || "").trim();
@@ -502,10 +603,13 @@ export function handlePostInvocation(payload, env = process.env) {
 
   const { stateDir } = resolveDataDirs(env);
   const state = loadGuardState(stateDir, convId);
+  const guardCtx = { state, stateDir, convId };
 
   return (
     evaluateLoopBreaker(traj, state, stateDir, convId, env) ??
     evaluatePollingGuard(traj, state, stateDir, convId, env) ??
+    evaluatePlanModeGuard(traj, guardCtx, env) ??
+    evaluateCodeScenePollGuard(traj, guardCtx, env) ??
     evaluateVerifyGate(payload, tpath, traj, state, stateDir, convId, env) ??
     {}
   );

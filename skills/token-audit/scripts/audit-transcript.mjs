@@ -218,9 +218,12 @@ function createAuditAccumulator() {
       over120s: { count: 0, uncachedIn: 0 },
       unknown: { count: 0, uncachedIn: 0 },
       idleWakeupDrains: { count: 0, uncachedIn: 0 },
+      planModeDrops: { count: 0, uncachedIn: 0 },
       byCause: { system_wakeup: 0, user_input: 0, tool_step: 0, other: 0 },
       offenders: [],
     },
+    planModeCalls: 0,
+    promptMotifs: new Map(),
     modelSwitches: 0,
     compressorHits: 0,
     compressorSavedChars: 0,
@@ -433,6 +436,10 @@ function isCacheDrop(prev, uIn, uCr) {
   return uIn > CACHE_DROP_MIN_UNCACHED && uCr < prev.cacheRead * 0.7;
 }
 
+function isPlanModeToolList(tools) {
+  return Array.isArray(tools) && tools.some((t) => t === "enter_plan_mode" || t === "exit_plan_mode");
+}
+
 function recordCacheDropIfNeeded(dropCtx, sess, acc) {
   const { ev, uIn, uCr, curTs, curToolLabels } = dropCtx;
   if (!isCacheDrop(sess.prevPlanner, uIn, uCr)) return;
@@ -441,6 +448,10 @@ function recordCacheDropIfNeeded(dropCtx, sess, acc) {
   cacheDrops.count += 1;
   cacheDrops.uncachedIn += uIn;
   cacheDrops.byCause[sess.prevNonPlannerCause] = (cacheDrops.byCause[sess.prevNonPlannerCause] || 0) + 1;
+  if (isPlanModeToolList(sess.prevPlanner.tools) || isPlanModeToolList(curToolLabels)) {
+    cacheDrops.planModeDrops.count += 1;
+    cacheDrops.planModeDrops.uncachedIn += uIn;
+  }
   const gapSec = elapsedSec(curTs, sess.prevPlanner.ts);
   bucketCacheDropGap(cacheDrops, gapSec, uIn, sess.prevNonPlannerCause);
   cacheDrops.offenders.push({
@@ -629,6 +640,7 @@ function recordToolCall(tc, sess, acc, activeTokens) {
     return;
   }
   if (name === "manage_task" && targs.Action === "status") acc.manageStatusPolls += 1;
+  else if (name === "enter_plan_mode" || name === "exit_plan_mode") acc.planModeCalls += 1;
   else if (EDIT_TOOLS.has(name)) recordEditTool(name, targs, sess, acc);
   else recordMcpOrSubagentTool(name, targs, acc);
   sess.pending.push([name, name, null]);
@@ -871,6 +883,26 @@ function scanSessionOversizedSteps(stepsDir, acc) {
   }
 }
 
+function extractPromptMotif(rawContent) {
+  const cleaned = String(rawContent || "")
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, "")
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, "")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
+    .trim();
+  const req = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(cleaned);
+  const body = (req ? req[1] : cleaned).trim().replace(/\s+/g, " ");
+  if (!body) return "";
+  const slash = /^(\/[a-zA-Z0-9_:-]+)/.exec(body);
+  if (slash) return slash[1];
+  return body.length >= 60 ? `${body.slice(0, 60)}...` : "";
+}
+
+function recordUserInputMotif(ev, sess, acc) {
+  if (sess.isSub) return;
+  const motif = extractPromptMotif(ev.content);
+  if (motif) inc(acc.promptMotifs, motif);
+}
+
 function dispatchTranscriptEvent(ev, sess, acc) {
   const evType = ev.type || "";
   if (evType === "CHECKPOINT") {
@@ -878,6 +910,7 @@ function dispatchTranscriptEvent(ev, sess, acc) {
   } else if (evType === "USER_INPUT") {
     sess.prevNonPlannerCause = "user_input";
     sess.passedVerifyCmds.clear();
+    recordUserInputMotif(ev, sess, acc);
     flushSessionStreak(sess, acc);
     flushSessionLoop(sess, acc);
   } else if (evType === "SYSTEM_MESSAGE") {

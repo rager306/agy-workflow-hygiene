@@ -1025,3 +1025,55 @@ test("v2.10.0: --surface ide falls back to Desktop 2.0 app brain, findTranscript
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.19.0 token-audit tracks planModeDrops, repeated root prompt motifs, and CodeScene over-polling tip", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-audit-v219-"));
+  try {
+    const logDir = path.join(tmp, ".gemini", "antigravity-cli", "brain", "conv-v219", ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const rows = [
+      { type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>/universal-skills:repo-next</USER_REQUEST>" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        created_at: "2026-12-22T01:00:00Z",
+        input_tokens: 5_000,
+        cache_read_tokens: 200_000,
+        output_tokens: 100,
+        tool_calls: [{ name: "enter_plan_mode", args: {} }],
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        created_at: "2026-12-22T01:00:10Z",
+        input_tokens: 210_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: Array.from({ length: 26 }, () => ({
+          name: "call_mcp_tool",
+          args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
+        })),
+      },
+      { type: "USER_INPUT", step_index: 6, content: "<USER_REQUEST>/universal-skills:repo-next</USER_REQUEST>" },
+    ];
+    fs.writeFileSync(
+      path.join(logDir, "transcript.jsonl"),
+      `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      "utf8",
+    );
+
+    const entries = findTranscripts({ homeDir: tmp, env: {}, surface: "cli", sessions: 10 });
+    const report = auditTranscriptFiles(entries);
+    assert.equal(report.planModeCalls, 1);
+    assert.equal(report.cacheDrops.planModeDrops.count, 1);
+    assert.equal(report.cacheDrops.planModeDrops.uncachedIn, 210_000);
+    assert.equal(report.promptMotifs.get("/universal-skills:repo-next"), 2);
+
+    const text = formatReport(report, { mcpConfig: { enabled: ["codescene", "repowise"], disabled: [] } });
+    assert.match(text, /plan_mode=1\(210,000t\)/);
+    assert.match(text, /CodeScene over-polling: codescene=26 vs codebase-memory-mcp=0, repowise=0/);
+    assert.match(text, /Repeated root prompt motifs \(>=2x\): "\/universal-skills:repo-next"=2x/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -83,16 +83,20 @@ function formatCacheOffender(o) {
   return `${o.convId}:${o.step}(${fmt(o.uncachedIn)}t,${gap},${o.cause}${prev}${cur})`;
 }
 
+function formatDropBucketSuffix(label, bucket) {
+  if (!bucket?.count) return "";
+  return ` | ${label}=${bucket.count}(${fmt(bucket.uncachedIn)}t)`;
+}
+
 function appendCacheDropLines(lines, r) {
   const cause = r.cacheDrops.byCause || { system_wakeup: 0, user_input: 0, tool_step: 0, other: 0 };
-  const idleSuffix = r.cacheDrops.idleWakeupDrains?.count
-    ? ` | idle_wakeup(>=25m)=${r.cacheDrops.idleWakeupDrains.count}(${fmt(r.cacheDrops.idleWakeupDrains.uncachedIn)}t)`
-    : "";
+  const idleSuffix = formatDropBucketSuffix("idle_wakeup(>=25m)", r.cacheDrops.idleWakeupDrains);
+  const planSuffix = formatDropBucketSuffix("plan_mode", r.cacheDrops.planModeDrops);
   const switchSuffix = r.modelSwitches ? ` | mid_session_model_switches=${r.modelSwitches}` : "";
   lines.push(
     `- Non-checkpoint cache drops: ${r.cacheDrops.count} (${fmt(r.cacheDrops.uncachedIn)} uncached_in | ` +
       `<120s=${r.cacheDrops.under120s.count}, >=120s=${r.cacheDrops.over120s.count}, unknown=${r.cacheDrops.unknown.count} | ` +
-      `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other}${idleSuffix}${switchSuffix})`,
+      `causes: wakeup=${cause.system_wakeup}, user=${cause.user_input}, tool=${cause.tool_step}, other=${cause.other}${idleSuffix}${planSuffix}${switchSuffix})`,
   );
   if (Array.isArray(r.cacheDrops.offenders) && r.cacheDrops.offenders.length > 0) {
     lines.push(
@@ -278,10 +282,39 @@ function appendSkillLines(lines, r, opts) {
   appendUnusedSkillsLine(lines, inv, r.skillReads);
 }
 
+function formatMotifEntry([k, v]) {
+  return `"${k}"=${v}x`;
+}
+
+function collectRepeatedMotifs(motifs) {
+  if (!(motifs instanceof Map)) return [];
+  return [...motifs.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
+}
+
+function appendCodeSceneRatioTip(lines, r) {
+  const cs = r.mcpServerCalls?.get("codescene") || 0;
+  const cbm = r.cbmCalls || 0;
+  if (cs < 25 || cs <= cbm) return;
+  const rw = r.mcpServerCalls?.get("repowise") || 0;
+  lines.push(
+    `  - CodeScene over-polling: codescene=${cs} vs codebase-memory-mcp=${cbm}, repowise=${rw} (tip: use repowise get_health for mid-wave triage and reserve codescene for commit/PR boundaries)`,
+  );
+}
+
+function appendPromptMotifLines(lines, r) {
+  const repeated = collectRepeatedMotifs(r.promptMotifs);
+  if (repeated.length === 0) return;
+  lines.push(`- Repeated root prompt motifs (>=2x): ${repeated.map(formatMotifEntry).join(", ")}`);
+}
+
 function appendMcpLines(lines, r, mcp) {
   if (!mcp) return;
   lines.push(`- Global MCP servers: ${mcp.enabled.length} enabled, ${mcp.disabled.length} disabled`);
   if (r.mcpServerCalls?.size > 0) lines.push(`  - MCP calls in window: ${formatMapTop(r.mcpServerCalls, 8)}`);
+  appendCodeSceneRatioTip(lines, r);
   const eagerTools = r.eagerMcpToolNames ? [...r.eagerMcpToolNames] : [];
   const unusedMcp = mcp.enabled.filter(
     (srv) => (r.mcpServerCalls?.get(srv) || 0) === 0 && !eagerTools.some((t) => t.startsWith(`mcp_${srv}_`)),
@@ -322,6 +355,7 @@ export function formatReport(r, opts = {}) {
   appendSkillLines(lines, r, opts);
   appendMcpLines(lines, r, opts.mcpConfig);
   appendGuardrailsLines(lines, opts.guardrailsTelemetry);
+  appendPromptMotifLines(lines, r);
   return lines.join("\n");
 }
 

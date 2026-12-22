@@ -386,3 +386,116 @@ test("PostInvocation reactive polling guard nudges once at 2x consecutive status
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and mid-wave codescene polling", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-v219-guards-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const dataDir = path.join(tmp, "data");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+    const payload = { conversationId: "conv-v219-1", transcriptPath: tpath };
+
+    // 1. enter_plan_mode at low context (<150K) -> silent
+    writeJsonl(tpath, [
+      { type: "USER_INPUT", step_index: 1, content: "plan feature" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        input_tokens: 10_000,
+        cache_read_tokens: 40_000,
+        tool_calls: [{ name: "enter_plan_mode", args: {} }],
+      },
+    ]);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+
+    // 2. enter_plan_mode at >=150K active tokens -> single cache-warmth nudge, deduped on repeat
+    writeJsonl(tpath, [
+      { type: "USER_INPUT", step_index: 1, content: "plan feature" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 10,
+        input_tokens: 20_000,
+        cache_read_tokens: 180_000,
+        tool_calls: [{ name: "enter_plan_mode", args: {} }],
+      },
+    ]);
+    const planNudge = handlePostInvocation(payload, env);
+    assert.equal(planNudge.terminationBehavior, undefined);
+    assert.match(planNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /Cache-Warmth Guard/);
+    assert.deepEqual(handlePostInvocation(payload, env), {});
+    assert.deepEqual(
+      handlePostInvocation({ ...payload, conversationId: "conv-v219-off" }, { ...env, AGY_PLAN_MODE_GUARD: "0" }),
+      {},
+    );
+
+    // 3. Mid-wave codescene polling (>=3 calls without commit boundary) -> single boundary nudge
+    const csRows = [
+      { type: "USER_INPUT", step_index: 1, content: "refactor" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 2,
+        tool_calls: [
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
+          },
+        ],
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        tool_calls: [
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: '"codescene"', ToolName: '"code_health_review"' },
+          },
+        ],
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 6,
+        tool_calls: [
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
+          },
+        ],
+      },
+    ];
+    writeJsonl(tpath, csRows);
+    const csPayload = { conversationId: "conv-v219-cs", transcriptPath: tpath };
+    const csNudge = handlePostInvocation(csPayload, env);
+    assert.match(csNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CodeHealth Boundary Guard/);
+    assert.deepEqual(handlePostInvocation(csPayload, env), {});
+
+    // 4. git commit resets mid-wave codescene counter
+    const resetRows = [
+      ...csRows,
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 8,
+        tool_calls: [{ name: "run_command", args: { CommandLine: '"git commit -m ship"' } }],
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 10,
+        tool_calls: [
+          {
+            name: "call_mcp_tool",
+            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
+          },
+        ],
+      },
+    ];
+    assert.equal(analyzeRecentTrajectory(resetRows).codesceneMidEditPolls, 1);
+    assert.deepEqual(
+      handlePostInvocation(
+        { ...csPayload, conversationId: "conv-v219-cs-off" },
+        { ...env, AGY_CODESCENE_POLL_GUARD: "0" },
+      ),
+      {},
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

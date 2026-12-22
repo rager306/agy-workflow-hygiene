@@ -2,6 +2,19 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.19.0] - 2026-12-22
+
+### Added
+- **High-context `enter_plan_mode` & mid-wave `codescene` polling guards (`scripts/post-invocation-guard.mjs`):**
+  - Emits ONE cache-warmth nudge per episode when `enter_plan_mode` fires at `>= 150K` active tokens (`AGY_PLAN_MODE_GUARD`, `AGY_PLAN_MODE_CACHE_THRESHOLD`).
+  - Emits ONE CodeHealth boundary nudge per edit window when `>= 3` mid-wave `codescene` (`code_health_score`/`code_health_review`) calls occur without an intervening `git add`/`git commit` boundary (`AGY_CODESCENE_POLL_GUARD`, `AGY_CODESCENE_POLL_THRESHOLD`), pointing to `repowise get_health` for iterative triage.
+- **`repowise` conflict & ignore audits (`skills/agy-doctor/scripts/doctor-checks-runtime.mjs`):** Added `auditRepowiseIntegration()` detecting `repowise-distill-hook-conflict` (overlapping `.claude/settings*.json` `repowise distill` hooks), `repowise-unignored-dir` (`.repowise/` missing from `.gitignore` / `.git/info/exclude`), and `repowise-copilot-instructions-present`.
+- **Enhanced `token-audit` diagnostics (`skills/token-audit/scripts/audit-transcript.mjs`, `audit-report.mjs`):** Tracks `planModeDrops` (cache-drop cost of `enter_plan_mode`/`exit_plan_mode`), `promptMotifs` (repeated root slash commands and `>= 60`-char prompts `>= 2x`), and flags `codescene` over-polling vs `codebase-memory-mcp` / `repowise`.
+- **Updated `R6` & `R8` (`rules/AGENTS.md`):** Encoded three-way `codebase-memory-mcp` / `repowise` / `codescene` routing and high-context `enter_plan_mode` cache-cliff guidance.
+
+### Fixed
+- **`cli.log` path resolution in `/agy-doctor` (`skills/agy-doctor/scripts/doctor-checks-runtime.mjs`):** Probes `<geminiHome>/antigravity-cli/cli.log` first before falling back to legacy `logs/cli.log`, restoring live `cli-oauth-429-noise` detection.
+
 ## [2.18.0] - 2026-12-20
 
 ### Changed

@@ -575,3 +575,57 @@ test("v2.15.0 agy-doctor parseArgs supports --cwd alias alongside --workspace", 
   assert.throws(() => parseArgs(["--cwd"]), /Missing value for --cwd/);
   assert.throws(() => parseArgs(["--cwd="]), /Missing value for --cwd/);
 });
+
+test("v2.19.0 agy-doctor audits repowise conflicts/ignore and resolves primary antigravity-cli/cli.log", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-doctor-v219-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(geminiHome, "antigravity-cli"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".git", "info"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".repowise"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".github"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(geminiHome, "antigravity-cli", "cli.log"),
+      [
+        "W1222 oauth token refresh failed: 429 Too Many Requests",
+        "W1222 oauth token refresh failed: 429 Too Many Requests",
+        "W1222 oauth token refresh failed: 429 Too Many Requests",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws, ".claude", "settings.json"),
+      JSON.stringify({ hooks: { PreToolUse: [{ command: "repowise distill" }] } }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(ws, ".github", "copilot-instructions.md"), "# Generated\n", "utf8");
+
+    const rep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      workspace: ws,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+    });
+    const codes = new Set(rep.findings.map((f) => f.code));
+    assert.equal(codes.has("cli-oauth-429-noise"), true);
+    assert.equal(codes.has("repowise-distill-hook-conflict"), true);
+    assert.equal(codes.has("repowise-unignored-dir"), true);
+    assert.equal(codes.has("repowise-copilot-instructions-present"), true);
+
+    // Excluding .repowise/ in .git/info/exclude clears repowise-unignored-dir
+    fs.writeFileSync(path.join(ws, ".git", "info", "exclude"), ".repowise/\n", "utf8");
+    const cleanRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      workspace: ws,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+    });
+    const cleanCodes = new Set(cleanRep.findings.map((f) => f.code));
+    assert.equal(cleanCodes.has("repowise-unignored-dir"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

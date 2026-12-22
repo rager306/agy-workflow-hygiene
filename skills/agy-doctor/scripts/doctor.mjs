@@ -36,6 +36,7 @@ import {
   auditHostSignals,
   auditHubDb,
   auditMcpFootprint,
+  auditRepowiseIntegration,
   collectUsageSummary,
   HUB_DB_BLOAT_BYTES,
   MCP_SCHEMA_BYTES_WARN,
@@ -88,6 +89,7 @@ export function runDoctor(opts = {}) {
   const mcp = auditMcpFootprint(ctx, allPlugins, findings);
   auditHubDb(ctx, findings);
   auditHostSignals(ctx, findings);
+  auditRepowiseIntegration(ctx, findings);
   auditDecisionConfig(ctx, findings);
   const usageSummary = collectUsageSummary(Boolean(opts.withUsage));
 

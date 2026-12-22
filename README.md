@@ -45,6 +45,8 @@ agy plugin install https://github.com/rager306/agy-workflow-hygiene
 | `AGY_LOOP_GUARD` | `on` | Set to `0`/`off` to disable the `PostInvocation` loop circuit breaker. |
 | `AGY_LOOP_NUDGE_THRESHOLD` / `AGY_LOOP_TERMINATE_THRESHOLD` | `5` / `8` | Consecutive identical tool-call thresholds for 1-shot recovery nudge and automatic termination. |
 | `AGY_POLL_GUARD` / `AGY_POLL_NUDGE_THRESHOLD` | `on` / `2` | Detects consecutive status-polling-only turns (`manage_task(status)`, `index_status`, `agent_run_status`, `datalake_job_status`) and emits 1 concise `R1` reactive-wakeup nudge per episode (set `0`/`off` to disable; never terminates). |
+| `AGY_PLAN_MODE_GUARD` / `AGY_PLAN_MODE_CACHE_THRESHOLD` | `on` / `150000` | Emits 1 cache-warmth nudge per episode when `enter_plan_mode` fires at `>= 150K` active tokens (`R8`). |
+| `AGY_CODESCENE_POLL_GUARD` / `AGY_CODESCENE_POLL_THRESHOLD` | `on` / `3` | Emits 1 CodeHealth boundary nudge when `>= 3` mid-wave `codescene` calls occur without an intervening `git add`/`git commit` boundary, pointing to `repowise get_health` for iterative triage. |
 | `AGY_VERIFY_GATE` | `off` | Set to `1` (or create `.agy-verify-gate` in workspace root) to enable the bounded `PostInvocation` post-write verification gate (`max 1` nudge per edit epoch). |
 | `AGY_WORKFLOW_HYGIENE_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Overrides writable state/request directory for hooks. |
 | `AGY_WORKFLOW_HYGIENE_RTK` | `off` | Set to `1` (with opt-in `run-command-guard.mjs install`) to delegate safe non-chained commands to an existing `rtk` binary on `PATH`. |
