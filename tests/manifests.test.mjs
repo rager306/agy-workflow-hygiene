@@ -9,31 +9,31 @@ import { stripBom } from "../scripts/host-compat.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("plugin.json and hooks.json are valid, zero custom agents, and zero active PreToolUse hooks by default", () => {
+function assertLifecycleHooksContract(hooks) {
+  const group = hooks["workflow-hygiene-lifecycle"];
+  assert.ok(group);
+  for (const key of ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation", "Stop"]) {
+    assert.equal(group[key]?.length, 1, `Expected 1 ${key} hook entry`);
+  }
+  assert.equal(group.PreToolUse[0].matcher, "enter_plan_mode");
+  assert.equal(group.PostToolUse[0].matcher, "run_command|call_mcp_tool|mcp_.*");
+  for (const [name, cfg] of Object.entries(hooks)) {
+    if (cfg?.enabled === false || !cfg?.PreToolUse) continue;
+    for (const entry of cfg.PreToolUse) {
+      assert.equal(entry.matcher, "enter_plan_mode", `${name} PreToolUse matcher must only target enter_plan_mode`);
+    }
+  }
+}
+
+test("plugin.json and hooks.json are valid, zero custom agents, and PreToolUse scoped strictly to enter_plan_mode", () => {
   const manifest = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8")));
   assert.match(manifest.name, /^[a-z0-9]+(-[a-z0-9]+)*$/);
-  assert.ok(manifest.displayName);
-  assert.ok(manifest.version);
-  assert.ok(manifest.logo);
+  assert.ok(manifest.displayName && manifest.version && manifest.logo);
   assert.equal(fs.existsSync(path.join(ROOT, manifest.logo)), true);
   assert.equal(fs.existsSync(path.join(ROOT, "agents")), false, "Must ship zero custom agents (R8 4x quota guard)");
 
   const hooks = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "hooks.json"), "utf8")));
-  const group = hooks["workflow-hygiene-lifecycle"];
-  assert.ok(group);
-  assert.ok(Array.isArray(group.SessionStart) && group.SessionStart.length === 1);
-  assert.ok(Array.isArray(group.PostToolUse) && group.PostToolUse.length === 1);
-  assert.equal(group.PostToolUse[0].matcher, "run_command|call_mcp_tool|mcp_.*");
-  assert.ok(Array.isArray(group.PostToolUse[0].hooks) && group.PostToolUse[0].hooks.length === 1);
-  assert.ok(Array.isArray(group.PreInvocation) && group.PreInvocation.length === 1);
-  assert.ok(Array.isArray(group.PostInvocation) && group.PostInvocation.length === 1);
-  assert.ok(Array.isArray(group.Stop) && group.Stop.length === 1);
-
-  // R1 / AE1: default plugin hooks.json must ship zero active PreToolUse handlers (0 ms overhead on run_command)
-  for (const [name, cfg] of Object.entries(hooks)) {
-    if (cfg?.enabled === false) continue;
-    assert.equal(cfg?.PreToolUse, undefined, `Hook group ${name} must not ship active PreToolUse by default`);
-  }
+  assertLifecycleHooksContract(hooks);
 
   const serializedHooks = JSON.stringify(hooks);
   assert.equal(serializedHooks.includes("$PLUGIN_ROOT"), false);
@@ -123,21 +123,22 @@ test("every skill folder in workflow-hygiene has valid strict-YAML SKILL.md fron
   );
 });
 
-test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {} when plugin dir is absent", () => {
+test("hooks.json inline ESM loaders execute cleanly on hit and fail open when plugin dir is absent", () => {
   const hooks = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "hooks.json"), "utf8")));
   const group = hooks["workflow-hygiene-lifecycle"];
-  const commands = [
-    group.SessionStart[0].command,
-    group.PostToolUse[0].hooks[0].command,
-    group.PreInvocation[0].command,
-    group.PostInvocation[0].command,
-    group.Stop[0].command,
+  const cases = [
+    { cmd: group.SessionStart[0].command, expected: {} },
+    { cmd: group.PreToolUse[0].hooks[0].command, expected: { decision: "allow" } },
+    { cmd: group.PostToolUse[0].hooks[0].command, expected: {} },
+    { cmd: group.PreInvocation[0].command, expected: {} },
+    { cmd: group.PostInvocation[0].command, expected: {} },
+    { cmd: group.Stop[0].command, expected: {} },
   ];
 
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "wh-loader-miss-"));
   try {
-    for (const cmd of commands) {
-      // Hit path (PLUGIN_ROOT points to this repo) with empty stdin -> valid {} JSON
+    for (const { cmd, expected } of cases) {
+      // Hit path (PLUGIN_ROOT points to this repo) with empty stdin -> valid fail-open JSON
       const hit = spawnSync(cmd, {
         shell: true,
         input: "{}",
@@ -146,9 +147,9 @@ test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {}
         windowsHide: true,
       });
       assert.equal(hit.status, 0, `Loader hit failed: ${hit.stderr}`);
-      assert.deepEqual(JSON.parse(hit.stdout.trim()), {});
+      assert.deepEqual(JSON.parse(hit.stdout.trim()), expected);
 
-      // Miss path (fully isolated HOME/USERPROFILE/GEMINI_HOME/cwd) -> hit===0 fails open with {}
+      // Miss path (fully isolated HOME/USERPROFILE/GEMINI_HOME/cwd) -> hit===0 fails open safely
       const miss = spawnSync(cmd, {
         shell: true,
         cwd: emptyDir,
@@ -165,7 +166,7 @@ test("hooks.json inline ESM loaders execute cleanly on hit and fail open with {}
         windowsHide: true,
       });
       assert.equal(miss.status, 0, `Loader miss failed: ${miss.stderr}`);
-      assert.deepEqual(JSON.parse(miss.stdout.trim()), {});
+      assert.deepEqual(JSON.parse(miss.stdout.trim()), expected);
     }
   } finally {
     fs.rmSync(emptyDir, { recursive: true, force: true });

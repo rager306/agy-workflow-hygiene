@@ -11,6 +11,10 @@ export const DEFAULT_MAX_DIAGNOSTIC_LINES = 25;
 
 const DIAGNOSTIC_LINE_RE =
   /(?:^|\b)(?:[A-Za-z]*error(?:\[|:|\s)|failed|failure|panic|exception|fatal|traceback|command exited with code [1-9]\d*|not ok \d+|test result:\s*FAILED|FAIL\b|ERR!)/i;
+const WARNING_LINE_RE = /(?:^|\b)warning(?:\[[^\]]*\]|:|\s)/i;
+const GREP_LINE_RE = /^((?:[A-Za-z]:[\\/])?[^\s:][^:\n]{0,220}):([1-9]\d*):(.*)$/;
+const GREP_PATH_LIKE_RE = /(?:[\\/]|(?:\.[A-Za-z0-9]{1,10})$)/;
+const TIMESTAMP_PREFIX_RE = /^(?:\d{1,4}|\d{4}-\d{2}-\d{2}[T ]\d{2})$/;
 
 const PRIORITY_JSON_KEYS = new Set([
   "error",
@@ -24,6 +28,15 @@ const PRIORITY_JSON_KEYS = new Set([
   "summary",
   "verdict",
   "conclusion",
+  "findings",
+  "issues",
+  "warnings",
+  "results",
+  "items",
+  "matches",
+  "files",
+  "score",
+  "health",
   "start",
   "end",
 ]);
@@ -90,11 +103,31 @@ function isDiffText(trimmed) {
   return /^--- a\//m.test(trimmed) && /^\+\+\+ b\//m.test(trimmed);
 }
 
+function matchGrepLine(ln) {
+  const m = GREP_LINE_RE.exec(ln);
+  if (!m) return null;
+  const file = m[1];
+  if (TIMESTAMP_PREFIX_RE.test(file) || !GREP_PATH_LIKE_RE.test(file)) return null;
+  return m;
+}
+
+function isGrepText(trimmed) {
+  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim() !== "");
+  if (lines.length < 12) return false;
+  const sample = lines.slice(0, 60);
+  let matched = 0;
+  for (const ln of sample) {
+    if (matchGrepLine(ln)) matched += 1;
+  }
+  return matched / sample.length >= 0.6;
+}
+
 export function classifyOutputKind(text) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return "flat";
   if (isJsonText(trimmed)) return "json";
   if (isDiffText(trimmed)) return "diff";
+  if (isGrepText(trimmed)) return "grep";
   if (isMarkdownDocument(trimmed)) return "markdown";
   return "log";
 }
@@ -157,13 +190,100 @@ function formatBoundedJsonSkeleton(skeleton, maxChars) {
   return `[JSON skeleton]\n${compact.slice(0, headB)}\n... [${omitted.toLocaleString("en-US")} chars omitted] ...\n${compact.slice(-tailB)}`;
 }
 
+function looksLikeJsonText(str) {
+  return str.startsWith("{") || str.startsWith("[");
+}
+
+function tryParseJsonBlock(text) {
+  const trimmed = text.trim();
+  if (!trimmed || !looksLikeJsonText(trimmed)) return trimmed;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+function extractMcpTextBlocks(parsed) {
+  const blocks = Array.isArray(parsed) ? parsed : parsed?.content;
+  if (!Array.isArray(blocks) || blocks.length === 0) return null;
+  if (!blocks.every((b) => b?.type === "text" && typeof b.text === "string")) return null;
+  return blocks;
+}
+
+function unwrapMcpTextEnvelope(parsed) {
+  const blocks = extractMcpTextBlocks(parsed);
+  if (!blocks) return parsed;
+  if (blocks.length === 1) {
+    const inner = blocks[0].text.trim();
+    return inner && looksLikeJsonText(inner) ? tryParseJsonBlock(inner) : parsed;
+  }
+  return blocks.map((b) => tryParseJsonBlock(b.text));
+}
+
 function compressJsonPayload(text, maxChars) {
   try {
-    const skeleton = summarizeJsonValue(JSON.parse(text.trim()), 0, 3);
+    const parsed = unwrapMcpTextEnvelope(JSON.parse(text.trim()));
+    const skeleton = summarizeJsonValue(parsed, 0, 3);
     return formatBoundedJsonSkeleton(skeleton, maxChars);
   } catch {
     return null;
   }
+}
+
+function formatGrepFileBlock(f) {
+  const noun = f.count === 1 ? "match" : "matches";
+  return [`${f.file} (${f.count} ${noun})`, ...f.samples].join("\n");
+}
+
+function getOrCreateGrepEntry(byFile, file) {
+  let entry = byFile.get(file);
+  if (!entry) {
+    entry = { file, count: 0, samples: [] };
+    byFile.set(file, entry);
+  }
+  return entry;
+}
+
+function appendGrepSample(entry, lineNo, text) {
+  if (entry.samples.length < 2) {
+    entry.samples.push(`  L${lineNo}: ${text.trim().slice(0, 120)}`);
+  }
+}
+
+function groupGrepMatches(lines) {
+  const byFile = new Map();
+  let totalMatches = 0;
+  for (const ln of lines) {
+    const m = matchGrepLine(ln);
+    if (!m) continue;
+    totalMatches += 1;
+    const entry = getOrCreateGrepEntry(byFile, m[1]);
+    entry.count += 1;
+    appendGrepSample(entry, m[2], m[3]);
+  }
+  return { byFile, totalMatches };
+}
+
+function compressGrepPayload(lines, maxChars) {
+  const { byFile, totalMatches } = groupGrepMatches(lines);
+  if (byFile.size === 0) return null;
+  const sorted = [...byFile.values()].sort((a, b) => b.count - a.count);
+  const budget = Math.max(1500, Math.floor(maxChars * 0.85));
+  const out = [`[Grep digest: ${totalMatches} matches across ${sorted.length} file(s)]`];
+  let used = out[0].length;
+  let shownFiles = 0;
+  for (const f of sorted) {
+    const block = formatGrepFileBlock(f);
+    if (used + block.length + 1 > budget && shownFiles > 0) {
+      out.push(`... [+${sorted.length - shownFiles} more file(s) omitted; narrow path or inspect full log]`);
+      break;
+    }
+    out.push(block);
+    used += block.length + 1;
+    shownFiles += 1;
+  }
+  return out.join("\n");
 }
 
 function pushBoundedSample(list, ln, limit) {
@@ -296,23 +416,30 @@ function formatDiagnosticEntry(lineNo, ln) {
   return `L${lineNo}: ${clipped}`;
 }
 
-function collectDiagnosticLines(lines, range, diagCap, maxDiag) {
+function collectMatchingLines(lines, range, limits, pattern) {
   const kept = [];
   const seen = new Set();
   let chars = 0;
   for (let i = range.start; i < range.end; i += 1) {
     const ln = lines[i];
-    if (!DIAGNOSTIC_LINE_RE.test(ln)) continue;
+    if (!pattern.test(ln)) continue;
     const trimmed = ln.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     const entry = formatDiagnosticEntry(i + 1, ln);
-    if (chars + entry.length + 1 > diagCap && kept.length > 0) break;
+    if (chars + entry.length + 1 > limits.diagCap && kept.length > 0) break;
     kept.push(entry);
     chars += entry.length + 1;
-    if (kept.length >= maxDiag) break;
+    if (kept.length >= limits.maxDiag) break;
   }
   return { lines: kept, chars };
+}
+
+function collectDiagnosticLines(lines, range, diagCap, maxDiag) {
+  const limits = { diagCap, maxDiag };
+  const errors = collectMatchingLines(lines, range, limits, DIAGNOSTIC_LINE_RE);
+  if (errors.lines.length > 0) return errors;
+  return collectMatchingLines(lines, range, limits, WARNING_LINE_RE);
 }
 
 function pushClippedFallback(fitted, textBlk, blockBudget) {
@@ -383,6 +510,7 @@ function compressFlatText(text, maxChars) {
 function buildStructuredBody(kind, text, lines, maxChars) {
   if (kind === "json") return compressJsonPayload(text, maxChars);
   if (kind === "diff") return compressDiffPayload(lines, maxChars);
+  if (kind === "grep") return compressGrepPayload(lines, maxChars);
   if (kind === "markdown") return compressMarkdownPayload(lines, maxChars);
   return null;
 }

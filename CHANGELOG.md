@@ -2,6 +2,24 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.20.0] - 2026-12-25
+
+### Added
+- **Preemptive `PreToolUse` `enter_plan_mode` cache-warmth guard (`scripts/plan-mode-pre-guard.mjs`, `hooks.json`):** Scoped strictly to `matcher: "enter_plan_mode"` (`0 ms` overhead on `run_command`, `edit_file`, `read_file`, and all other tools). Inspects latest active tokens from `transcriptPath` (or persisted conversation state) and emits `{ decision: "ask", reason }` at `>= 150K` tokens (`AGY_PLAN_MODE_CACHE_THRESHOLD`) BEFORE `enter_plan_mode` executes and busts the prompt cache prefix (always exits `0` with explicit `{ decision: "allow" }` fail-open).
+- **Structured `grep`/`rg` digest, MCP text-envelope JSON unwrapping, and warning-fallback diagnostics (`scripts/compress-formats.mjs`):**
+  - Detects `file:line:text` `rg`/`grep` outputs (`kind === "grep"`) and folds them into a per-file match count + sample digest (`[Grep digest: N matches across M file(s)]`).
+  - Unwraps MCP `[{ type: "text", text: "<json>" }]` / `{ content: [...] }` envelopes inside `compressJsonPayload()` and prioritizes common analysis keys (`findings`, `issues`, `warnings`, `results`, `items`, `matches`, `files`, `score`, `health`).
+  - Falls back to deduplicated `warning:` / `warning[...]` lines in `collectDiagnosticLines()` when a log spill (such as `cargo clippy`) has zero error lines.
+- **`agy 1.6.4` diagnostics in `/agy-doctor` (`skills/agy-doctor/scripts/`):**
+  - Accepts a positional workspace path (`doctor.mjs <dir>`) alongside `--workspace` / `--cwd`.
+  - Adds `skills-eviction-before-mcp-risk` (`WARN`) when combined active skills and MCP schema footprints risk silent skill eviction on `agy >= 1.6.4`.
+  - Adds `swarm-skips-plugin-hooks` (`INFO`) noting upstream `#2739` (native `/swarm` skips installed plugin hooks/rules).
+  - Updates `custom-agent-4x-quota` (`#1890` `1.5.32` parity + `#2716` frontmatter `model:` override) and disabled/unused MCP guidance (`#2614`/`#2608`, preferring `agy mcp remove <name>`).
+
+### Changed
+- **Stronger `PostInvocation` reactive polling guard (`scripts/post-invocation-guard.mjs`):** Tracks window-level standalone polling turns across intervening 0-tool wait turns (`>= 3`) in addition to consecutive streaks (`>= 2`), and directs agents to `NotificationTimeoutSeconds` on `run_command` (fixed in `agy 1.6.4`).
+- **Updated `rules/AGENTS.md` (`R1`, `R2`, `R7`, `R8`):** Aligned with `agy 1.6.4` (`NotificationTimeoutSeconds`, per-file `rg --max-count` caveat, phase-aware compaction + `/btw` `>80K` warning, `#1890`/`#2716`, `#2695` explicit `model` in `/swarm`, `#2739`, `1.6.0` non-interactive subagents, and `#2614` `agy mcp remove`).
+
 ## [2.19.0] - 2026-12-22
 
 ### Added

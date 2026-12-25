@@ -629,3 +629,47 @@ test("v2.19.0 agy-doctor audits repowise conflicts/ignore and resolves primary a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.20.0 agy-doctor accepts positional workspace path and checks 1.6.4 skill-before-MCP eviction & #2739 swarm hooks", () => {
+  assert.equal(parseArgs(["/tmp/demo-pos"]).workspace, "/tmp/demo-pos");
+  assert.equal(parseArgs(["--json", "/tmp/demo-pos-2"]).workspace, "/tmp/demo-pos-2");
+  assert.throws(() => parseArgs(["/tmp/a", "/tmp/b"]), /Unknown argument: \/tmp\/b/);
+  assert.throws(() => parseArgs(["--workspace", "/tmp/a", "/tmp/b"]), /Unknown argument: \/tmp\/b/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-doctor-v220-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const cfgDir = path.join(geminiHome, "config");
+    fs.mkdirSync(path.join(cfgDir, "plugins", "demo-hooks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "demo-hooks", "plugin.json"),
+      JSON.stringify({ name: "demo-hooks", version: "1.0.0" }),
+    );
+    fs.writeFileSync(
+      path.join(cfgDir, "plugins", "demo-hooks", "hooks.json"),
+      JSON.stringify({ g: { Stop: [{ type: "command", command: "node -e \"process.stdout.write('{}')\"" }] } }),
+    );
+
+    // 42 active skills + 6 MCP servers -> triggers agy 1.6.4 skills-eviction-before-mcp-risk
+    for (let i = 0; i < 42; i += 1) {
+      const sdir = path.join(tmp, ".agents", "skills", `sk-${i}`);
+      fs.mkdirSync(sdir, { recursive: true });
+      fs.writeFileSync(path.join(sdir, "SKILL.md"), `---\nname: sk-${i}\ndescription: Skill ${i} helper\n---\n`);
+    }
+    const mcpServers = {};
+    for (let i = 1; i <= 6; i += 1) mcpServers[`m${i}`] = { command: "node" };
+    fs.writeFileSync(path.join(cfgDir, "mcp_config.json"), JSON.stringify({ mcpServers }));
+
+    const rep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+    });
+    const codes = new Set(rep.findings.map((f) => f.code));
+    assert.equal(codes.has("skills-eviction-before-mcp-risk"), true);
+    assert.equal(codes.has("swarm-skips-plugin-hooks"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

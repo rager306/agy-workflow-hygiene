@@ -285,8 +285,15 @@ function updateWindowTracking(calls, stepIdx, ev, state) {
   for (const tc of calls) recordToolCallTracking(tc, stepIdx, state);
 }
 
-function extractPlannerWindow(events, startIdx) {
-  const state = {
+function recordWindowPoll(record, stepIdx, state) {
+  if (!record.isPollingOnly) return;
+  state.windowPollTurns += 1;
+  if (state.windowPollFirstStep < 0) state.windowPollFirstStep = stepIdx;
+  if (record.pollLabel) state.windowPollLabels.add(record.pollLabel);
+}
+
+function createPlannerWindowState() {
+  return {
     plannerTurns: [],
     lastSourceEditStep: -1,
     lastVerifyStep: -1,
@@ -296,28 +303,34 @@ function extractPlannerWindow(events, startIdx) {
     latestPlanModeTokens: 0,
     codesceneMidEditPolls: 0,
     codescenePollStartStep: -1,
+    windowPollTurns: 0,
+    windowPollFirstStep: -1,
+    windowPollLabels: new Set(),
   };
+}
 
-  for (let i = startIdx; i < events.length; i += 1) {
-    const ev = events[i];
-    if (ev?.type !== "PLANNER_RESPONSE") continue;
-    const stepIdx = typeof ev.step_index === "number" ? ev.step_index : i;
-    state.lastPlannerStep = stepIdx;
-    const calls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
-    state.lastPlannerHasToolCalls = calls.length > 0;
-
-    if (calls.length === 0) {
-      state.plannerTurns.length = 0;
-      state.latestPlanModeStep = -1;
-      state.latestPlanModeTokens = 0;
-      continue;
-    }
-
-    const record = buildPlannerTurnRecord(stepIdx, calls);
-    if (record.sig) state.plannerTurns.push(record);
-    updateWindowTracking(calls, stepIdx, ev, state);
+function processPlannerEvent(ev, idx, state) {
+  const stepIdx = typeof ev.step_index === "number" ? ev.step_index : idx;
+  state.lastPlannerStep = stepIdx;
+  const calls = Array.isArray(ev.tool_calls) ? ev.tool_calls : [];
+  state.lastPlannerHasToolCalls = calls.length > 0;
+  if (calls.length === 0) {
+    state.plannerTurns.length = 0;
+    state.latestPlanModeStep = -1;
+    state.latestPlanModeTokens = 0;
+    return;
   }
+  const record = buildPlannerTurnRecord(stepIdx, calls);
+  if (record.sig) state.plannerTurns.push(record);
+  recordWindowPoll(record, stepIdx, state);
+  updateWindowTracking(calls, stepIdx, ev, state);
+}
 
+function extractPlannerWindow(events, startIdx) {
+  const state = createPlannerWindowState();
+  for (let i = startIdx; i < events.length; i += 1) {
+    if (events[i]?.type === "PLANNER_RESPONSE") processPlannerEvent(events[i], i, state);
+  }
   return state;
 }
 
@@ -410,6 +423,9 @@ export function analyzeRecentTrajectory(events) {
     latestPlanModeTokens: window.latestPlanModeTokens,
     codesceneMidEditPolls: window.codesceneMidEditPolls,
     codescenePollStartStep: window.codescenePollStartStep,
+    windowPollTurns: window.windowPollTurns,
+    windowPollFirstStep: window.windowPollFirstStep,
+    windowPollLabel: [...window.windowPollLabels].join(", "),
   };
 }
 
@@ -524,18 +540,39 @@ function evaluateLoopBreaker(traj, state, stateDir, convId, env) {
   );
 }
 
+function isWindowPollHit(traj, pollNudgeAt) {
+  if (traj.pollCount < 1 || traj.windowPollFirstStep < 0) return false;
+  return traj.windowPollTurns >= Math.max(3, pollNudgeAt + 1);
+}
+
+function resolvePollingEpisode(traj, pollNudgeAt) {
+  if (traj.pollCount >= pollNudgeAt && traj.pollStartStep >= 0) {
+    return {
+      key: `poll:${traj.pollStartStep}`,
+      detail: `${traj.pollCount} consecutive status-polling turns (\`${traj.pollLabel}\`)`,
+    };
+  }
+  if (isWindowPollHit(traj, pollNudgeAt)) {
+    const label = traj.windowPollLabel || traj.pollLabel;
+    return {
+      key: `poll-win:${traj.windowPollFirstStep}`,
+      detail: `${traj.windowPollTurns} standalone status-polling turns in this window (\`${label}\`)`,
+    };
+  }
+  return null;
+}
+
 function evaluatePollingGuard(traj, state, stateDir, convId, env) {
   if (isDisabledEnv(env.AGY_POLL_GUARD)) return null;
   const pollNudgeAt = parsePositiveInt(env.AGY_POLL_NUDGE_THRESHOLD, DEFAULT_POLL_NUDGE_THRESHOLD, 2);
-  if (traj.pollCount < pollNudgeAt || traj.pollStartStep < 0) return null;
+  const hit = resolvePollingEpisode(traj, pollNudgeAt);
+  if (!hit || state.last_poll_nudged_episode === hit.key) return null;
 
-  const pollKey = `poll:${traj.pollStartStep}`;
-  if (state.last_poll_nudged_episode === pollKey) return null;
-  state.last_poll_nudged_episode = pollKey;
+  state.last_poll_nudged_episode = hit.key;
   saveGuardState(stateDir, convId, state);
   return buildSystemInject(
-    `[Reactive Wakeup Guard] Detected ${traj.pollCount} consecutive status-polling turns (\`${traj.pollLabel}\`). ` +
-      "Stop polling background tasks or async indexers (R1); continue independent work or end your turn cleanly and wait for reactive wakeup.",
+    `[Reactive Wakeup Guard] Detected ${hit.detail}. ` +
+      "Stop polling background tasks or async indexers (R1); set `NotificationTimeoutSeconds` on `run_command` (fixed in agy 1.6.4), continue independent work, or end your turn cleanly and wait for reactive wakeup.",
   );
 }
 

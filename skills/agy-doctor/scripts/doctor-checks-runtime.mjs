@@ -176,7 +176,7 @@ function emitDisabledMcpFinding(inv, findings) {
     "mcp-disabled-acp-bug",
     inv.firstDisabledTarget || inv.mcpCfgPath,
   )(
-    `${list.length} MCP server(s) marked "disabled": true (${list.slice(0, 6).join(", ")}); \`agy acp\` (#2446) and headless \`agy -p\` (#1088) still spawn disabled entries — remove unused entries if using ACP/headless mode.`,
+    `${list.length} MCP server(s) marked "disabled": true (${list.slice(0, 6).join(", ")}); \`agy acp\` (#2446) and headless \`agy -p\` (#1088/#2614/#2608) still spawn disabled entries and refresh OAuth — remove unused entries via \`agy mcp remove <name>\`.`,
   );
 }
 
@@ -242,7 +242,7 @@ function emitMcpSchemaFindings(inv, scanState, cachedSchemaBytes, findings) {
       "mcp-turn1-footprint",
       inv.mcpCfgPath,
     )(
-      `${inv.enabledServers.length} enabled MCP server(s) (${cachedToolSchemas} cached tool schemas) inflate Turn-1 baseline; disable unused servers with \`agy mcp disable <name>\`.`,
+      `${inv.enabledServers.length} enabled MCP server(s) (${cachedToolSchemas} cached tool schemas) inflate Turn-1 baseline; remove unused global servers with \`agy mcp remove <name>\` (preferred over \`disable\` per #2614).`,
     );
   }
   emitAnyOfSchemaFinding(inv, scanState.anyOfSchemaTools, findings);
@@ -284,6 +284,28 @@ export function auditMcpFootprint(ctx, allPlugins, findings) {
     mcpAnyOfSchemas: scanState.anyOfSchemaTools.length,
     staleMcpCacheDirs: scanState.staleCacheDirs.length,
   };
+}
+
+function hasHighSkillFootprint(skillState) {
+  return (skillState?.activeCount || 0) >= 40 || (skillState?.promptChars || 0) >= 16_000;
+}
+
+function hasHighMcpFootprint(mcp) {
+  return (mcp?.cachedMcpSchemaBytes || 0) >= MCP_SCHEMA_BYTES_WARN || (mcp?.enabledMcpServers || 0) >= MCP_SERVERS_WARN;
+}
+
+export function auditCustomizationBudgetRisk(ctx, skillState, mcp, findings) {
+  if (!hasHighSkillFootprint(skillState) || !hasHighMcpFootprint(mcp)) return;
+  const estSkillTok = Math.ceil(skillState.promptChars / 4);
+  const schemaKiB = (mcp.cachedMcpSchemaBytes / 1024).toFixed(1);
+  pushFinding(
+    findings,
+    "WARN",
+    "skills-eviction-before-mcp-risk",
+    path.join(ctx.configDir, "mcp_config.json"),
+  )(
+    `Combined Turn-1 footprint (${skillState.activeCount} active skills ~${estSkillTok.toLocaleString()} tok + ${mcp.enabledMcpServers} MCP servers / ${schemaKiB} KiB schemas) risks silent skill eviction on agy >= 1.6.4 (skills/workflows/subagents are evicted BEFORE MCP tools); set \`disable-model-invocation: true\` on unused skills and run \`agy mcp remove <name>\` on unused global MCP servers.`,
+  );
 }
 
 function recordBadHubFile(fpath, fname, result) {
@@ -451,7 +473,7 @@ export function auditHostSignals(ctx, findings) {
       severity: "WARN",
       code: "cli-oauth-429-noise",
       target: cliLogPath,
-      message: `Detected ${oauth429Count} recent OAuth 429 rate-limit entries in cli.log tail — disable unused OAuth MCP servers (\`agy mcp disable <name>\`) to stop background refresh churn.`,
+      message: `Detected ${oauth429Count} recent OAuth 429 rate-limit entries in cli.log tail — remove unused OAuth MCP servers (\`agy mcp remove <name>\`, #2608/#2614) to stop background refresh churn.`,
     });
   }
 }

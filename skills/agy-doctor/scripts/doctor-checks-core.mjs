@@ -191,7 +191,7 @@ export function auditCustomAgents(ctx, allPlugins, findings) {
       severity: "WARN",
       code: "custom-agent-4x-quota",
       target: customAgents[0],
-      message: `Found ${customAgents.length} custom agent file(s) (custom agents incur 4x Gemini quota on agy >= 1.5.17): ${sample}`,
+      message: `Found ${customAgents.length} custom agent file(s) (4x Gemini quota on agy 1.5.17-1.5.31; reverted to 1x in 1.5.32 [#1890], but frontmatter \`model:\` still overrides invoke_subagent Model [#2716]): ${sample}`,
     });
   }
   return customAgents;
@@ -545,10 +545,29 @@ function collectHookFilePaths(ctx, allPlugins) {
   return hookFiles;
 }
 
+function isPluginHookFile(hf, globalHooksPath, workspaceHooksPath) {
+  if (hf === globalHooksPath) return false;
+  return !workspaceHooksPath || hf !== workspaceHooksPath;
+}
+
+function reportSwarmPluginHookNote(ctx, pluginHookFiles, hasGlobalHooks, findings) {
+  if (pluginHookFiles <= 0 || hasGlobalHooks) return;
+  findings.push({
+    severity: "INFO",
+    code: "swarm-skips-plugin-hooks",
+    target: path.join(ctx.configDir, "plugins"),
+    message: `${pluginHookFiles} installed plugin hooks.json file(s) detected; note upstream #2739: native /swarm workers skip plugin hooks/rules and only run standalone ~/.gemini/config/hooks.json or workspace .agents/hooks.json.`,
+  });
+}
+
 export function auditHooks(ctx, allPlugins, pluginsByName, findings) {
   let snapshotHookCount = 0;
+  let pluginHookFiles = 0;
+  const globalHooksPath = path.join(ctx.configDir, "hooks.json");
+  const wsHooksPath = ctx.workspace ? path.join(ctx.workspace, ".agents", "hooks.json") : "";
   for (const hf of collectHookFilePaths(ctx, allPlugins)) {
     if (auditHooksFile(hf, findings)) snapshotHookCount += 1;
+    if (isPluginHookFile(hf, globalHooksPath, wsHooksPath)) pluginHookFiles += 1;
   }
   const hasDedupedFastPair = pluginsByName.has("workflow-hygiene") && pluginsByName.has("agy-fast");
   const effectiveSnapshotHooks = hasDedupedFastPair ? snapshotHookCount - 1 : snapshotHookCount;
@@ -560,4 +579,5 @@ export function auditHooks(ctx, allPlugins, pluginsByName, findings) {
       message: `Detected ${snapshotHookCount} hooks.json files registering SessionStart snapshot handlers.`,
     });
   }
+  reportSwarmPluginHookNote(ctx, pluginHookFiles, fs.existsSync(globalHooksPath), findings);
 }

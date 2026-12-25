@@ -406,7 +406,7 @@ test("scanSkillInventory and scanMcpConfig report Turn-1 footprint, disable-mode
     );
     assert.match(text, /Unused active user skills \(0 reads in window\): 1\/2 \[bloated-unused\(~\d+t\)\]/);
     assert.match(text, /Global MCP servers: 3 enabled, 1 disabled/);
-    assert.match(text, /Unused enabled MCP servers \(0 calls in window\): idle-mcp \(tip: agy mcp disable <name>\)/);
+    assert.match(text, /Unused enabled MCP servers \(0 calls in window\): idle-mcp \(tip: agy mcp remove <name>/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

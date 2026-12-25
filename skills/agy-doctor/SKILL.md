@@ -15,14 +15,14 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
 
 ## What It Checks
 
-1. **4x Custom-Agent Quota Traps (`#1890`)**: Detects custom `agents/*.md` files in installed plugins, `~/.agents/agents/`, or `<workspace>/.agents/agents/`.
+1. **Custom-Agent Quota & Model-Override Traps (`#1890` / `#2716`)**: Detects custom `agents/*.md` files in installed plugins, `~/.agents/agents/`, or `<workspace>/.agents/agents/` (`4x` quota on `1.5.17–1.5.31`, reverted to `1x` in `1.5.32`; frontmatter `model:` still silently overrides `invoke_subagent(Model=...)` on `>= 1.5.32`).
 2. **20,000-Token `defaultRulesBudget` (`#202731`)**: Sums all active `always_on` rules across `~/.gemini/config/AGENTS.md`, `~/.gemini/config/rules/`, plugin `rules/`, and workspace `AGENTS.md` / `.agents/rules/`, warning above 15,000 tokens and flagging errors above 20,000 tokens.
 3. **Duplicate Plugin Discovery (`#1937`)**: Flags plugins installed in more than one discovery root (`~/.gemini/config/plugins`, surface-specific `plugins/`, or `.agents/plugins/`).
 4. **Hook Protocol & Cross-Platform Safety**:
    - Flags `PreToolUse` fail-open handlers that emit `{}` without an explicit `"decision"` (Antigravity treats `{}` in `PreToolUse` as `deny`).
    - Flags grouped `{"hooks":[...]}` entries inside flat lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) or flat handlers inside `PreToolUse`/`PostToolUse` (schema mismatch drops the entire `hooks.json`).
    - Flags shell-expanded `$PLUGIN_ROOT` / `${PLUGIN_ROOT}` and `python3`/`.sh` commands that fail on Windows `cmd /c`.
-5. **MCP Turn-1 Footprint & Cache Hygiene**: Counts enabled MCP servers in `mcp_config.json`, cached tool schemas and total byte size (`>50 KiB` ACP eager eviction risk), `anyOf`/`oneOf` schema-coercion advisories (`mcp-schema-anyof-oneof`), and orphaned cache directories under `<appDataDir>/mcp/`.
+5. **MCP Turn-1 Footprint, `1.6.4` Skill-Before-MCP Eviction & Cache Hygiene**: Counts enabled and `"disabled": true` MCP servers (`#2446`/`#2614`/`#2608`), cached tool schemas and total byte size (`>50 KiB` risk), combined Turn-1 `skills-eviction-before-mcp-risk` (`agy >= 1.6.4` evicts skills before MCP tools), `anyOf`/`oneOf` schema-coercion advisories (`mcp-schema-anyof-oneof`), orphaned cache directories under `<appDataDir>/mcp/`, and `/swarm` plugin-hook isolation advisories (`#2739`).
 6. **App/Hub Summary Store Health**: Flags empty or unreadable `~/.gemini/antigravity/{agyhub_summaries_proto.pb,conversation_summaries.db}` files (`hub-db-corrupt-or-empty`) that can trigger Antigravity Hub crash loops.
 
 ## Run
@@ -30,11 +30,13 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
 Locate `<plugin-root>` (`~/.gemini/config/plugins/workflow-hygiene` on Linux/WSL, `%USERPROFILE%\.gemini\config\plugins\workflow-hygiene` on Windows, or `.agents/plugins/workflow-hygiene` when installed workspace-locally), then run:
 
 ```bash
+node <plugin-root>/skills/agy-doctor/scripts/doctor.mjs "$(pwd)"
+# or explicitly:
 node <plugin-root>/skills/agy-doctor/scripts/doctor.mjs --workspace "$(pwd)"
 ```
 
 Flags:
-- `--workspace <dir>`: Workspace root to include in rule, agent, and hook checks (defaults to current working directory).
+- `[workspace-dir]` / `--workspace <dir>` / `--cwd <dir>`: Workspace root to include in rule, agent, and hook checks (defaults to current working directory).
 - `--json`: Emit machine-readable JSON summary and findings.
 - `--strict`: Exit `1` if any `ERROR` finding is present (default exit `0`).
 - `--with-usage`: Also query `agy usage --json` (`agy >= 1.5.22`, fail-open) to display remaining 5h/weekly quota pools.
@@ -43,4 +45,4 @@ Flags:
 
 - Fix `ERROR` items first (`pretooluse-empty-object-deny`, `rules-budget-exceeded`).
 - For `custom-agent-4x-quota`, remove custom `agents/*.md` and use built-in `self`/`research` subagents with `rules/` and `skills/`.
-- For `mcp-turn1-footprint`, suspend unused global MCP servers via `agy mcp disable <name>`.
+- For `mcp-turn1-footprint` or `skills-eviction-before-mcp-risk`, remove unused global MCP servers via `agy mcp remove <name>` (preferred over `disable` per `#2614`) and set `disable-model-invocation: true` on unused skills.

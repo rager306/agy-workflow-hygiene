@@ -32,6 +32,7 @@ import {
   SKILLS_WARN_CHARS,
 } from "./doctor-checks-core.mjs";
 import {
+  auditCustomizationBudgetRisk,
   auditDecisionConfig,
   auditHostSignals,
   auditHubDb,
@@ -87,6 +88,7 @@ export function runDoctor(opts = {}) {
   const { skillState, duplicateSkills } = auditSkills(ctx, allPlugins, findings);
   auditHooks(ctx, allPlugins, pluginsByName, findings);
   const mcp = auditMcpFootprint(ctx, allPlugins, findings);
+  auditCustomizationBudgetRisk(ctx, skillState, mcp, findings);
   auditHubDb(ctx, findings);
   auditHostSignals(ctx, findings);
   auditRepowiseIntegration(ctx, findings);
@@ -148,25 +150,45 @@ function formatTextReport(report) {
   return `${lines.join("\n")}\n`;
 }
 
+const BOOL_FLAGS = {
+  "--json": "json",
+  "--strict": "strict",
+  "--with-usage": "withUsage",
+  "--help": "help",
+  "-h": "help",
+};
+
+function parseEqualsWorkspaceArg(a) {
+  if (!a.startsWith("--workspace=") && !a.startsWith("--cwd=")) return null;
+  const eq = a.indexOf("=");
+  const val = a.slice(eq + 1).trim();
+  if (!val) throw new Error(`Missing value for ${a.slice(0, eq)}`);
+  return val;
+}
+
 export function parseArgs(argv) {
   const opts = { json: false, strict: false, withUsage: false, workspace: "" };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--json") opts.json = true;
-    else if (a === "--strict") opts.strict = true;
-    else if (a === "--with-usage") opts.withUsage = true;
-    else if (a === "--help" || a === "-h") opts.help = true;
-    else if (a === "--workspace" || a === "--cwd") {
+    if (BOOL_FLAGS[a]) {
+      opts[BOOL_FLAGS[a]] = true;
+      continue;
+    }
+    if (a === "--workspace" || a === "--cwd") {
       if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
       opts.workspace = argv[++i];
-    } else if (a.startsWith("--workspace=") || a.startsWith("--cwd=")) {
-      const eq = a.indexOf("=");
-      const val = a.slice(eq + 1).trim();
-      if (!val) throw new Error(`Missing value for ${a.slice(0, eq)}`);
-      opts.workspace = val;
-    } else {
-      throw new Error(`Unknown argument: ${a}`);
+      continue;
     }
+    const eqVal = parseEqualsWorkspaceArg(a);
+    if (eqVal !== null) {
+      opts.workspace = eqVal;
+      continue;
+    }
+    if (!a.startsWith("-") && !opts.workspace) {
+      opts.workspace = a;
+      continue;
+    }
+    throw new Error(`Unknown argument: ${a}`);
   }
   return opts;
 }
@@ -182,8 +204,8 @@ export function runCli(argv = process.argv.slice(2)) {
   }
   if (opts.help) {
     process.stdout.write(
-      `Usage: node doctor.mjs [--workspace <dir> | --cwd <dir>] [--json] [--strict] [--with-usage]\n` +
-        `Audits Antigravity plugins, 4x custom agents, 20K rules budget, hooks, and MCP Turn-1 footprint.\n`,
+      `Usage: node doctor.mjs [workspace-dir] [--workspace <dir> | --cwd <dir>] [--json] [--strict] [--with-usage]\n` +
+        `Audits Antigravity plugins, custom agents, 20K rules budget, 1.6.4 skill/MCP eviction risk, hooks, and MCP Turn-1 footprint.\n`,
     );
     return 0;
   }

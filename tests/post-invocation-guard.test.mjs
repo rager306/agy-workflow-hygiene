@@ -387,15 +387,40 @@ test("PostInvocation reactive polling guard nudges once at 2x consecutive status
   }
 });
 
-test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and mid-wave codescene polling", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-v219-guards-"));
+function makeManageStatusTurn(stepIndex, taskId) {
+  return {
+    type: "PLANNER_RESPONSE",
+    step_index: stepIndex,
+    tool_calls: [{ name: "manage_task", args: { Action: '"status"', TaskId: JSON.stringify(taskId) } }],
+  };
+}
+
+function makeCodeSceneTurn(stepIndex, toolName) {
+  return {
+    type: "PLANNER_RESPONSE",
+    step_index: stepIndex,
+    tool_calls: [{ name: "call_mcp_tool", args: { ServerName: '"codescene"', ToolName: JSON.stringify(toolName) } }],
+  };
+}
+
+function buildInterleavedPollingRows() {
+  return [
+    { type: "USER_INPUT", step_index: 1, content: "wait for build" },
+    makeManageStatusTurn(2, "t1"),
+    { type: "PLANNER_RESPONSE", step_index: 3, response: "waiting..." },
+    makeManageStatusTurn(4, "t1"),
+    { type: "PLANNER_RESPONSE", step_index: 5, response: "still waiting..." },
+    makeManageStatusTurn(6, "t1"),
+  ];
+}
+
+test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-v219-plan-"));
   try {
     const tpath = path.join(tmp, "transcript.jsonl");
-    const dataDir = path.join(tmp, "data");
-    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: dataDir };
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") };
     const payload = { conversationId: "conv-v219-1", transcriptPath: tpath };
 
-    // 1. enter_plan_mode at low context (<150K) -> silent
     writeJsonl(tpath, [
       { type: "USER_INPUT", step_index: 1, content: "plan feature" },
       {
@@ -408,7 +433,6 @@ test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and
     ]);
     assert.deepEqual(handlePostInvocation(payload, env), {});
 
-    // 2. enter_plan_mode at >=150K active tokens -> single cache-warmth nudge, deduped on repeat
     writeJsonl(tpath, [
       { type: "USER_INPUT", step_index: 1, content: "plan feature" },
       {
@@ -427,40 +451,21 @@ test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and
       handlePostInvocation({ ...payload, conversationId: "conv-v219-off" }, { ...env, AGY_PLAN_MODE_GUARD: "0" }),
       {},
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
-    // 3. Mid-wave codescene polling (>=3 calls without commit boundary) -> single boundary nudge
+test("v2.19.0 PostInvocation guards mid-wave codescene polling and resets on commit", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-v219-cs-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") };
     const csRows = [
       { type: "USER_INPUT", step_index: 1, content: "refactor" },
-      {
-        type: "PLANNER_RESPONSE",
-        step_index: 2,
-        tool_calls: [
-          {
-            name: "call_mcp_tool",
-            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
-          },
-        ],
-      },
-      {
-        type: "PLANNER_RESPONSE",
-        step_index: 4,
-        tool_calls: [
-          {
-            name: "call_mcp_tool",
-            args: { ServerName: '"codescene"', ToolName: '"code_health_review"' },
-          },
-        ],
-      },
-      {
-        type: "PLANNER_RESPONSE",
-        step_index: 6,
-        tool_calls: [
-          {
-            name: "call_mcp_tool",
-            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
-          },
-        ],
-      },
+      makeCodeSceneTurn(2, "code_health_score"),
+      makeCodeSceneTurn(4, "code_health_review"),
+      makeCodeSceneTurn(6, "code_health_score"),
     ];
     writeJsonl(tpath, csRows);
     const csPayload = { conversationId: "conv-v219-cs", transcriptPath: tpath };
@@ -468,7 +473,6 @@ test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and
     assert.match(csNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /CodeHealth Boundary Guard/);
     assert.deepEqual(handlePostInvocation(csPayload, env), {});
 
-    // 4. git commit resets mid-wave codescene counter
     const resetRows = [
       ...csRows,
       {
@@ -476,16 +480,7 @@ test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and
         step_index: 8,
         tool_calls: [{ name: "run_command", args: { CommandLine: '"git commit -m ship"' } }],
       },
-      {
-        type: "PLANNER_RESPONSE",
-        step_index: 10,
-        tool_calls: [
-          {
-            name: "call_mcp_tool",
-            args: { ServerName: '"codescene"', ToolName: '"code_health_score"' },
-          },
-        ],
-      },
+      makeCodeSceneTurn(10, "code_health_score"),
     ];
     assert.equal(analyzeRecentTrajectory(resetRows).codesceneMidEditPolls, 1);
     assert.deepEqual(
@@ -495,6 +490,22 @@ test("v2.19.0 PostInvocation guards high-context enter_plan_mode cache drops and
       ),
       {},
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.20.0 PostInvocation catches window-level standalone polling across intervening 0-tool wait turns", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-v220-winpoll-"));
+  try {
+    const tpath = path.join(tmp, "transcript.jsonl");
+    const env = { AGY_WORKFLOW_HYGIENE_DATA_DIR: path.join(tmp, "data") };
+    writeJsonl(tpath, buildInterleavedPollingRows());
+    const winPollPayload = { conversationId: "conv-v220-winpoll", transcriptPath: tpath };
+    const winNudge = handlePostInvocation(winPollPayload, env);
+    assert.match(winNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /3 standalone status-polling turns/);
+    assert.match(winNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /NotificationTimeoutSeconds/);
+    assert.deepEqual(handlePostInvocation(winPollPayload, env), {});
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

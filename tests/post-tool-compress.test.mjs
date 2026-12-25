@@ -408,3 +408,75 @@ test("v2.12.0 handlePostToolUseAsync runs opt-in Decision 2 middle-block surviva
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function buildSampleGrepLines(fileCount, matchesPerFile) {
+  return Array.from({ length: fileCount * matchesPerFile }, (_, idx) => {
+    const f = Math.floor(idx / matchesPerFile) + 1;
+    const m = (idx % matchesPerFile) + 1;
+    return `src/module_${f}.rs:${m * 10}:    let value_${m} = compute_something(${"x".repeat(45)});`;
+  });
+}
+
+test("v2.20.0 compressToolResult folds grep/rg digests and unwraps MCP text JSON envelopes", () => {
+  const grepRaw = buildSampleGrepLines(30, 6).join("\n");
+  assert.equal(classifyOutputKind(grepRaw), "grep");
+  const grepOut = compressToolResult(grepRaw, { maxChars: 3000 });
+  assert.equal(typeof grepOut, "string");
+  assert.match(grepOut, /\[Grep digest: 180 matches across 30 file\(s\)\]/);
+  assert.match(grepOut, /src\/module_1\.rs \(6 matches\)/);
+
+  const innerJson = JSON.stringify({
+    status: "ok",
+    findings: Array.from({ length: 80 }, (_, i) => ({ id: i, detail: "d".repeat(120) })),
+    score: 9.4,
+  });
+  const envOut = compressToolResult(JSON.stringify({ content: [{ type: "text", text: innerJson }] }), {
+    maxChars: 3000,
+  });
+  assert.equal(typeof envOut, "string");
+  assert.match(envOut, /\[JSON skeleton\]/);
+  assert.match(envOut, /"score":\s*9\.4/);
+  assert.match(envOut, /\+77 more items/);
+});
+
+test("v2.20.0 compressToolResult preserves warning-only cargo clippy spills when zero errors exist", () => {
+  const clippyLines = Array.from({ length: 240 }, (_, i) => `   Compiling crate_${i + 1} v0.1.0 (${"c".repeat(55)})`);
+  clippyLines[119] = "warning: unused variable `cache_key` in src/engine.rs:42";
+  clippyLines[134] = "warning[clippy::needless_borrow]: expression creates a reference";
+  const clippyOut = compressToolResult(clippyLines.join("\n"), { maxChars: 3000 });
+  assert.equal(typeof clippyOut, "string");
+  assert.match(clippyOut, /L120: warning: unused variable/);
+  assert.match(clippyOut, /L135: warning\[clippy::needless_borrow\]/);
+});
+
+test("v2.20.0 grep classifier rejects timestamped logs, handles Windows paths, and preserves multi-block MCP envelopes", () => {
+  const tsLogs = Array.from(
+    { length: 80 },
+    (_, i) => `2026-12-25T01:02:${String(i % 60).padStart(2, "0")}: service tick ${"t".repeat(50)}`,
+  );
+  tsLogs[40] = "12:34:56: ERROR critical boom in worker";
+  assert.equal(classifyOutputKind(tsLogs.join("\n")), "log");
+
+  const winGrep = Array.from(
+    { length: 60 },
+    (_, i) => `C:\\repo\\src\\mod_${i % 10}.rs:${i + 1}: fn handle_${i}(${"a".repeat(50)}) {}`,
+  ).join("\n");
+  assert.equal(classifyOutputKind(winGrep), "grep");
+  assert.match(
+    compressToolResult(winGrep, { maxChars: 3000 }) || "",
+    /\[Grep digest: 60 matches across 10 file\(s\)\]/,
+  );
+
+  const multiBlock = JSON.stringify({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ items: Array.from({ length: 40 }, (_, i) => `item-${i}-${"x".repeat(80)}`) }),
+      },
+      { type: "text", text: "CRITICAL_TRAILING_SUMMARY_BLOCK" },
+    ],
+  });
+  const multiOut = compressToolResult(multiBlock, { maxChars: 2000 });
+  assert.equal(typeof multiOut, "string");
+  assert.match(multiOut, /CRITICAL_TRAILING_SUMMARY_BLOCK/);
+});

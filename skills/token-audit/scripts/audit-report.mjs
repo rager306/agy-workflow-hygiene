@@ -321,7 +321,7 @@ function appendMcpLines(lines, r, mcp) {
   );
   if (unusedMcp.length > 0) {
     lines.push(
-      `  - Unused enabled MCP servers (0 calls in window): ${unusedMcp.join(", ")} (tip: agy mcp disable <name>)`,
+      `  - Unused enabled MCP servers (0 calls in window): ${unusedMcp.join(", ")} (tip: agy mcp remove <name>; avoid disable in headless -p per #2614)`,
     );
   }
 }
