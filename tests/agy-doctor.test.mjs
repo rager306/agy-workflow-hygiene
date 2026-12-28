@@ -673,3 +673,51 @@ test("v2.20.0 agy-doctor accepts positional workspace path and checks 1.6.4 skil
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.21.0 agy-doctor audits long-lived agy CLI worker RSS/swap and honors AGY_DOCTOR_RSS_WARN_MIB", async () => {
+  const { parsePsWorkerLine } = await import("../skills/agy-doctor/scripts/doctor-checks-procs.mjs");
+  const parsedAgy = parsePsWorkerLine("  12345  1000 172800 3145728 agy -c");
+  assert.equal(parsedAgy?.pid, 12345);
+  assert.equal(parsedAgy?.rssMiB, 3072);
+  assert.equal(parsePsWorkerLine("  22222  1000  50000 4000000 /opt/bin/language_server --standalone"), null);
+  assert.equal(parsePsWorkerLine("  33333  1000  50000  20000 /usr/local/bin/herdr server"), null);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wh-doctor-v221-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
+    const mockWorkers = [
+      { pid: 1001, workspace: "worker-a", rssMiB: 4100, swapMiB: 512, uptimeSec: 216_000 },
+      { pid: 1002, workspace: "worker-b", rssMiB: 640, swapMiB: 0, uptimeSec: 3600 },
+    ];
+    const rep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+      listProcesses: () => mockWorkers,
+    });
+    assert.equal(rep.summary.workerProcesses.count, 2);
+    assert.equal(rep.summary.workerProcesses.highRssCount, 1);
+    assert.equal(rep.summary.workerProcesses.maxRssMiB, 4100);
+    const rssFinding = rep.findings.find((f) => f.code === "worker-high-rss");
+    assert.ok(rssFinding);
+    assert.match(rssFinding.message, /worker-a/);
+    assert.match(rssFinding.message, /512 MiB swap/);
+
+    // Raising threshold above 4100 MiB clears the warning
+    const quietRep = runDoctor({
+      env: { GEMINI_HOME: geminiHome, HOME: tmp, AGY_DOCTOR_RSS_WARN_MIB: "5120" },
+      homeDir: tmp,
+      adminSettingsPath: path.join(tmp, "missing-admin.json"),
+      cliLogPath: path.join(tmp, "missing-cli.log"),
+      listProcesses: () => mockWorkers,
+    });
+    assert.equal(
+      quietRep.findings.some((f) => f.code === "worker-high-rss"),
+      false,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

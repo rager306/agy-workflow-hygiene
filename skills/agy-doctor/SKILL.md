@@ -24,6 +24,7 @@ Run a fast, offline, read-only audit of the local Antigravity configuration acro
    - Flags shell-expanded `$PLUGIN_ROOT` / `${PLUGIN_ROOT}` and `python3`/`.sh` commands that fail on Windows `cmd /c`.
 5. **MCP Turn-1 Footprint, `1.6.4` Skill-Before-MCP Eviction & Cache Hygiene**: Counts enabled and `"disabled": true` MCP servers (`#2446`/`#2614`/`#2608`), cached tool schemas and total byte size (`>50 KiB` risk), combined Turn-1 `skills-eviction-before-mcp-risk` (`agy >= 1.6.4` evicts skills before MCP tools), `anyOf`/`oneOf` schema-coercion advisories (`mcp-schema-anyof-oneof`), orphaned cache directories under `<appDataDir>/mcp/`, and `/swarm` plugin-hook isolation advisories (`#2739`).
 6. **App/Hub Summary Store Health**: Flags empty or unreadable `~/.gemini/antigravity/{agyhub_summaries_proto.pb,conversation_summaries.db}` files (`hub-db-corrupt-or-empty`) that can trigger Antigravity Hub crash loops.
+7. **Long-Lived Worker RSS / Swap Growth**: Inspects running `agy` CLI worker processes (`ps` + Linux `/proc/<pid>/{status,cwd}`) and warns (`worker-high-rss`) when any process exceeds `AGY_DOCTOR_RSS_WARN_MIB` (default `2560` MiB / `2.5 GiB`; set `0`/`off` to disable), reporting PID, workspace basename, RSS, swap, and uptime so bloated workers can be recycled at an idle milestone boundary.
 
 ## Run
 

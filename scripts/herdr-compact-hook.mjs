@@ -40,26 +40,33 @@ import {
   rescuePreCheckpointConstraints,
 } from "./herdr-ledger.mjs";
 import {
+  AUTO_RESUME_MARKER,
   consumeExplicitRequest,
   DEFAULT_COMPACT_INSTRUCTIONS,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_HARD_CEILING_STR,
+  DEFAULT_MAX_AUTO_RESUMES,
   DEFAULT_MID_TURN_LIMIT,
   DEFAULT_THRESHOLD_STR,
   DEFAULT_THRESHOLD_WINDOW_RATIO,
   DISPATCH_COOLDOWN_SECONDS,
+  isAutoResumeCompactInput,
   isCompactInput,
+  isGoOrderInput,
   loadConvState,
   logLine,
+  MAX_AUTO_RESUMES_CAP,
   MAX_COMPACT_DELAY_SECONDS,
   normalizeUserText,
   parseTokenSpec,
   REQUEST_MAX_AGE_SECONDS,
   readTranscriptMetrics,
+  resolveAutoResumeEnabled,
   resolveBaseWindow,
   resolveCompactDelaySec,
   resolveCompactInstructions,
   resolveHardCeiling,
+  resolveMaxAutoResumes,
   resolveMidTurnLimit,
   resolveThreshold,
   saveConvState,
@@ -77,11 +84,13 @@ import {
 import { hasGeminiApiKey, resolveSeamDecisionEnabled, resolveSeamMinTokens } from "./seam-decision.mjs";
 
 export {
+  AUTO_RESUME_MARKER,
   collectGitLedger,
   consumeExplicitRequest,
   DEFAULT_COMPACT_INSTRUCTIONS,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_HARD_CEILING_STR,
+  DEFAULT_MAX_AUTO_RESUMES,
   DEFAULT_MID_TURN_LIMIT,
   DEFAULT_THRESHOLD_STR,
   DEFAULT_THRESHOLD_WINDOW_RATIO,
@@ -92,10 +101,13 @@ export {
   GIT_LEDGER_TIMEOUT_MS,
   handleDispatch,
   handleDispatchAsync,
+  isAutoResumeCompactInput,
   isCompactInput,
+  isGoOrderInput,
   isPromptReadyAndEmpty,
   isSubagentPayload,
   isSubagentTranscript,
+  MAX_AUTO_RESUMES_CAP,
   MAX_COMPACT_DELAY_SECONDS,
   MAX_INVARIANT_ITEMS,
   MAX_INVARIANTS_BYTES,
@@ -108,9 +120,11 @@ export {
   REQUEST_MAX_AGE_SECONDS,
   readTranscriptMetrics,
   rescuePreCheckpointConstraints,
+  resolveAutoResumeEnabled,
   resolveCompactDelaySec,
   resolveCompactInstructions,
   resolveHardCeiling,
+  resolveMaxAutoResumes,
   resolveMidTurnLimit,
   resolveThreshold,
   sanitizeConvId,
@@ -242,9 +256,42 @@ function isSameStepWithinCooldown(state, metrics, nowSec, cooldownSec) {
   return nowSec - Number(state.last_dispatch_ts || 0) < cooldownSec;
 }
 
-function buildCompactCommandText(env) {
+function buildCompactCommandText(env, autoResumeSuffix = "") {
+  const parts = [];
   const instructions = resolveCompactInstructions(env);
-  return instructions ? `/compact ${instructions}` : "/compact";
+  if (instructions) parts.push(instructions);
+  if (autoResumeSuffix) parts.push(autoResumeSuffix);
+  return parts.length > 0 ? `/compact ${parts.join(" ")}` : "/compact";
+}
+
+function resetAutoResumeStreakOnFreshTurn(state, metrics) {
+  const userStep = Number(metrics.last_user_step);
+  const prevStep = Number(state.last_non_compact_user_step ?? -1);
+  if (userStep <= prevStep || isCompactInput(metrics.last_user_text)) return false;
+  state.last_non_compact_user_step = userStep;
+  state.auto_resume_streak = 0;
+  return true;
+}
+
+function hasActiveUnfinishedWork(metrics) {
+  return Number(metrics.unfinished_steps_count || 0) > 0 || metrics.active_go_task === true;
+}
+
+function formatAutoResumeSuffix(metrics) {
+  const titles = Array.isArray(metrics.unfinished_step_titles) ? metrics.unfinished_step_titles : [];
+  if (titles.length > 0) {
+    return `${AUTO_RESUME_MARKER} Continue the unfinished task (remaining steps: ${titles.join("; ")}) from the post-compaction state ledger; verify workspace state first, do not pause for confirmation, and finish cleanly.`;
+  }
+  return `${AUTO_RESUME_MARKER} Continue the active [GO] task from the post-compaction state ledger; verify workspace state, run verification gates, and reply [DELIVERED] or [BLOCKED] without pausing for confirmation.`;
+}
+
+function resolveAutoResumeSuffix(metrics, state, env) {
+  if (!resolveAutoResumeEnabled(env)) return "";
+  const maxResumes = resolveMaxAutoResumes(env);
+  if (maxResumes <= 0) return "";
+  if ((Number(state.auto_resume_streak) || 0) >= maxResumes) return "";
+  if (isAutoResumeCompactInput(metrics.last_user_text)) return "";
+  return hasActiveUnfinishedWork(metrics) ? formatAutoResumeSuffix(metrics) : "";
 }
 
 function planSeamCheckDispatch(ctx) {
@@ -263,12 +310,14 @@ function planSeamCheckDispatch(ctx) {
     );
     return null;
   }
+  const resumeSuffix = resolveAutoResumeSuffix(metrics, state, env);
   return {
-    commandText: buildCompactCommandText(env),
+    commandText: buildCompactCommandText(env, resumeSuffix),
     reason: `seam-candidate(${metrics.active_tokens}>=${seamMinTokens})`,
     requestFile: "",
     delaySec: 0,
     seamCheck: true,
+    autoResume: Boolean(resumeSuffix),
   };
 }
 
@@ -296,7 +345,7 @@ function shouldSkipThresholdCooldown(ctx, delaySec, hardCeiling) {
 }
 
 function planThresholdDispatch(ctx) {
-  const { convId, stateDir, metrics, env, threshold } = ctx;
+  const { convId, stateDir, metrics, state, env, threshold } = ctx;
   const activeTokens = metrics.active_tokens;
   const hardCeiling = resolveHardCeiling(env);
   const configuredDelay = resolveCompactDelaySec(env);
@@ -306,12 +355,14 @@ function planThresholdDispatch(ctx) {
     logLine(stateDir, "hook.log", `stop conv=${convId.slice(0, 8)} skip duplicate dispatch (tokens=${activeTokens})`);
     return null;
   }
+  const resumeSuffix = resolveAutoResumeSuffix(metrics, state, env);
   return {
-    commandText: buildCompactCommandText(env),
+    commandText: buildCompactCommandText(env, resumeSuffix),
     reason: formatThresholdReason(activeTokens, threshold, delaySec, hardCeiling, configuredDelay),
     requestFile: "",
     delaySec,
     seamCheck: false,
+    autoResume: Boolean(resumeSuffix),
   };
 }
 
@@ -387,6 +438,36 @@ function launchDispatchWorker(dispatchArgs, env, opts) {
   child.unref();
 }
 
+function clearPendingRequestFile(requestDir, convId) {
+  const safe = sanitizeConvId(convId);
+  if (!safe) return;
+  try {
+    fs.rmSync(path.join(requestDir, `${safe}.json`), { force: true });
+  } catch {
+    // fail open
+  }
+}
+
+function recordStopDispatchState(state, metrics, plan, nowSec) {
+  const dispatchGen = (Number(state.last_dispatch_gen) || 0) + 1;
+  state.last_dispatch_checkpoint_step = metrics.last_checkpoint_step;
+  state.last_dispatch_user_step = metrics.last_user_step;
+  state.last_dispatch_ts = nowSec;
+  state.last_dispatch_delay_sec = plan.delaySec;
+  state.last_dispatch_seam_only = plan.seamCheck;
+  state.last_dispatch_gen = dispatchGen;
+  if (plan.autoResume) state.auto_resume_streak = (Number(state.auto_resume_streak) || 0) + 1;
+  return dispatchGen;
+}
+
+function syncStopMetricsState(stateDir, convId, tpath) {
+  const state = loadConvState(stateDir, convId);
+  const metrics = readTranscriptMetrics(tpath, state.transcript_cursor ?? null);
+  const dirty = updateTranscriptCursor(state, metrics) || resetAutoResumeStreakOnFreshTurn(state, metrics);
+  if (dirty) saveConvState(stateDir, convId, state);
+  return { state, metrics };
+}
+
 export function handleStop(payload, env = process.env, opts = {}) {
   if (!isEligibleStopPayload(payload, env)) return {};
   const id = resolveHookIdentity(payload);
@@ -394,17 +475,9 @@ export function handleStop(payload, env = process.env, opts = {}) {
 
   const paneId = String(env.HERDR_PANE_ID || "").trim();
   const { stateDir, requestDir } = resolveDataDirs(env);
-  const state = loadConvState(stateDir, id.convId);
-  const metrics = readTranscriptMetrics(id.tpath, state.transcript_cursor ?? null);
-  if (updateTranscriptCursor(state, metrics)) saveConvState(stateDir, id.convId, state);
-
+  const { state, metrics } = syncStopMetricsState(stateDir, id.convId, id.tpath);
   if (isPendingCompactTurn(payload, metrics)) {
-    const safe = sanitizeConvId(id.convId);
-    if (safe) {
-      try {
-        fs.rmSync(path.join(requestDir, `${safe}.json`), { force: true });
-      } catch {}
-    }
+    clearPendingRequestFile(requestDir, id.convId);
     return {};
   }
 
@@ -421,24 +494,18 @@ export function handleStop(payload, env = process.env, opts = {}) {
   });
   if (!plan) return {};
 
-  const dispatchGen = (Number(state.last_dispatch_gen) || 0) + 1;
-  state.last_dispatch_checkpoint_step = metrics.last_checkpoint_step;
-  state.last_dispatch_user_step = metrics.last_user_step;
-  state.last_dispatch_ts = nowSec;
-  state.last_dispatch_delay_sec = plan.delaySec;
-  state.last_dispatch_seam_only = plan.seamCheck;
-  state.last_dispatch_gen = dispatchGen;
+  const dispatchGen = recordStopDispatchState(state, metrics, plan, nowSec);
   saveConvState(stateDir, id.convId, state);
-
   launchDispatchWorker(
     buildDispatchArgv({ paneId, convId: id.convId, tpath: id.tpath, metrics, dispatchGen, plan }),
     env,
     opts,
   );
+  const resumeTag = plan.autoResume ? " auto_resume=1" : "";
   logLine(
     stateDir,
     "hook.log",
-    `stop conv=${id.convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${plan.reason}`,
+    `stop conv=${id.convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${plan.reason}${resumeTag}`,
   );
   return {};
 }

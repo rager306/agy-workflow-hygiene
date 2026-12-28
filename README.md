@@ -30,6 +30,8 @@ agy plugin install https://github.com/rager306/agy-workflow-hygiene
 | Environment Variable | Default | Effect |
 | --- | --- | --- |
 | `AGY_HERDR_AUTO_COMPACT_THRESHOLD` | `360K` | Token threshold for clean-boundary `/compact` inside Herdr (`0` or `off` disables threshold mode; supports `K`, `M`, `%`). |
+| `AGY_HERDR_AUTO_RESUME` / `AGY_HERDR_MAX_AUTO_RESUMES` | `on` / `1` | When Herdr auto-`/compact` fires mid-task (unfinished `update_steps` or active `[GO]` task before `[DELIVERED]`/`[BLOCKED]`), sends a bounded `[auto-resume]` continuation prompt so `agy` resumes instead of stalling idle at `>` (`0`/`off` disables; capped to `0..3` consecutive resumes and never fires on genuinely finished turns). |
+| `AGY_DOCTOR_RSS_WARN_MIB` | `2560` | RSS warning threshold in MiB (`2.5 GiB`, `0`/`off` disables) for long-lived `agy` CLI worker diagnostics in `/agy-doctor`. |
 | `AGY_HERDR_COMPACT_DELAY_SEC` | `0` | Optional cache-aware idle delay (seconds, e.g. `240`) before threshold `/compact` in Herdr; aborts if a new user turn arrives and is bypassed at `AGY_HERDR_HARD_CEILING`. |
 | `AGY_HERDR_HARD_CEILING` | `650K` | Context token ceiling above which `AGY_HERDR_COMPACT_DELAY_SEC` is bypassed for immediate Herdr `/compact`. |
 | `AGY_HERDR_COMPACT_INSTRUCTIONS` | `off` | Set to `on` (7-rule compact template) or custom single-line text to append compaction instructions to automatic Herdr `/compact`. |

@@ -31,6 +31,7 @@ import {
   SKILLS_WARN_ACTIVE,
   SKILLS_WARN_CHARS,
 } from "./doctor-checks-core.mjs";
+import { auditWorkerProcesses, WORKER_RSS_WARN_MIB_DEFAULT, WORKER_UPTIME_INFO_HOURS } from "./doctor-checks-procs.mjs";
 import {
   auditCustomizationBudgetRisk,
   auditDecisionConfig,
@@ -57,6 +58,8 @@ export {
   RULES_WARN_TOKENS,
   SKILLS_WARN_ACTIVE,
   SKILLS_WARN_CHARS,
+  WORKER_RSS_WARN_MIB_DEFAULT,
+  WORKER_UPTIME_INFO_HOURS,
 };
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
@@ -93,6 +96,7 @@ export function runDoctor(opts = {}) {
   auditHostSignals(ctx, findings);
   auditRepowiseIntegration(ctx, findings);
   auditDecisionConfig(ctx, findings);
+  const workerProcesses = auditWorkerProcesses(ctx, findings);
   const usageSummary = collectUsageSummary(Boolean(opts.withUsage));
 
   const counts = { ERROR: 0, WARN: 0, INFO: 0 };
@@ -119,6 +123,7 @@ export function runDoctor(opts = {}) {
       cachedMcpSchemaBytes: mcp.cachedMcpSchemaBytes,
       mcpAnyOfSchemas: mcp.mcpAnyOfSchemas,
       staleMcpCacheDirs: mcp.staleMcpCacheDirs,
+      workerProcesses,
       usage: usageSummary,
       counts,
     },
@@ -133,6 +138,13 @@ function formatTextReport(report) {
     `Plugins: ${s.pluginsInstalled} | Custom agents (4x): ${s.customAgentFiles} | Rules: ~${s.estRuleTokens.toLocaleString()}/${s.rulesBudgetTokens.toLocaleString()} tok (${s.alwaysOnRuleFiles} files) | MCP: ${s.enabledMcpServers} servers (${s.cachedMcpToolSchemas} schemas, ${(s.cachedMcpSchemaBytes / 1024).toFixed(1)} KiB)`,
     `Findings: ${s.counts.ERROR} ERROR, ${s.counts.WARN} WARN, ${s.counts.INFO} INFO`,
   ];
+  if (s.workerProcesses && s.workerProcesses.count > 0) {
+    const wp = s.workerProcesses;
+    const maxStr = wp.maxRssMiB >= 1024 ? `${(wp.maxRssMiB / 1024).toFixed(2)} GiB` : `${wp.maxRssMiB} MiB`;
+    const warnNote =
+      wp.highRssCount > 0 ? ` (${wp.highRssCount} >= ${(wp.warnThresholdMiB / 1024).toFixed(1)} GiB)` : "";
+    lines.push(`Workers (agy): ${wp.count} proc(s), max RSS ${maxStr}${warnNote}`);
+  }
   if (Array.isArray(s.usage) && s.usage.length > 0) {
     const parts = s.usage.map(
       (g) => `${g.name}: ${g.buckets.map((b) => `${b.window}=${b.remainingPct ?? "?"}%`).join(", ")}`,

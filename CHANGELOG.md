@@ -2,6 +2,16 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.21.0] - 2026-12-28
+
+### Added
+- **Loop-proof post-auto-`/compact` continuation in Herdr (`scripts/herdr-metrics.mjs`, `scripts/herdr-compact-hook.mjs`):**
+  - Tracks unfinished `update_steps` (`in_progress`/`pending` count + up to 3 titles) and active `[GO]` tasks (cleared on `[DELIVERED]`/`[BLOCKED]` replies, new non-`[GO]` turns, or `CHECKPOINT`) inside incremental `readTranscriptMetrics` (`cursor_version: 2`).
+  - When threshold or seam auto-`/compact` triggers during unfinished in-flight work, appends a deterministic `[auto-resume]` continuation prompt (`/compact [auto-resume] Continue ...`) so `agy` CLI immediately resumes from the compacted ledger instead of stalling idle at `>`.
+  - Strict anti-loop guard: genuinely finished turns still receive bare `/compact`; consecutive auto-resumes are capped by `AGY_HERDR_MAX_AUTO_RESUMES` (default `1`, max `3`, reset on the next non-`/compact` user turn), refuse to chain on `[auto-resume]` turns, and can be disabled via `AGY_HERDR_AUTO_RESUME=off`.
+- **Long-lived `agy` CLI worker RSS/swap diagnostics in `/agy-doctor` (`skills/agy-doctor/scripts/doctor-checks-procs.mjs`, `doctor.mjs`):**
+  - Inspects running `agy` CLI workers (excluding `language_server` and `herdr`), reports RSS, Linux `VmSwap`, workspace basename, and uptime, emits `WARN` (`worker-high-rss`) above `AGY_DOCTOR_RSS_WARN_MIB` (default `2560` MiB / `2.5 GiB`), and adds a compact `workerProcesses` summary to text and JSON doctor output.
+
 ## [2.20.0] - 2026-12-25
 
 ### Added

@@ -42,6 +42,7 @@ Schedule a clean turn-boundary `/compact` so the `Stop` hook dispatches compacti
 3. Finish your turn cleanly without calling further tools. The `Stop` hook in `workflow-hygiene` will verify that the pane is idle with an empty prompt box and dispatch `/compact`.
 
 Optional env tuning for automatic threshold compaction in Herdr:
+- `AGY_HERDR_AUTO_RESUME=on` (default `on`; `0`/`off` disables) & `AGY_HERDR_MAX_AUTO_RESUMES=1` (`0..3`): when threshold auto-compact triggers while unfinished `update_steps` or an active `[GO]` task is in flight, appends a bounded `[auto-resume]` continuation prompt so `agy` resumes instead of stalling idle at `>` (capped to 1 consecutive auto-resume per user turn and skipped on finished turns so it can never loop).
 - `AGY_HERDR_COMPACT_INSTRUCTIONS=on` (or custom single-line text): append compact hygiene rules to automatic threshold `/compact` dispatches.
 - `AGY_HERDR_COMPACT_DELAY_SEC=240`: cache-aware idle delay before automatic threshold compaction (cancels automatically if a new user turn arrives; bypassed immediately once context reaches `AGY_HERDR_HARD_CEILING`, default `650K`).
 
