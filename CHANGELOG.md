@@ -2,6 +2,13 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.22.0] - 2026-12-30
+
+### Fixed
+- **Herdr auto-compact pane detection & guaranteed worker lifecycle logging (`scripts/herdr-dispatch.mjs`):** Widened visible pane read window (`DISPATCH_READ_LINES` `18 -> 30`) to reduce `prompt_box_not_found` aborts on tall/wrapped panes and wrapped dispatch execution in error-capturing handlers so every spawned worker emits a terminal `dispatch.log` record (`worker_error=...` on uncaught exceptions).
+- **Atomic log rotation (`scripts/herdr-metrics.mjs`):** Switched `trimLogIfOversized` from non-atomic `fs.writeFileSync` to `writeFileAtomic`.
+- **Decision 2 parity & Biome VCS ignore (`scripts/host-decision-config.mjs`, `scripts/seam-decision.mjs`, `biome.json`):** Aligned `timeoutMs` lower bound (`300..30000`), added `AKIA`/`ASIA`, URL credentials, and `TYPESAFE_API_KEY` redaction, and enabled Biome VCS ignore + `!!**/.repowise`.
+
 ## [2.21.0] - 2026-12-28
 
 ### Added

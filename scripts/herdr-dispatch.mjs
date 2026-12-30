@@ -11,7 +11,7 @@ import { evaluateSeamDecision, resolveSeamThreshold } from "./seam-decision.mjs"
 const DISPATCH_SETTLE_MS = 600;
 const DISPATCH_WAIT_TIMEOUT_MS = 15_000;
 const DISPATCH_WAIT_PROC_MS = 20_000;
-const DISPATCH_READ_LINES = 18;
+const DISPATCH_READ_LINES = 30;
 
 export const OVERLAY_MARKERS = [
   "esc Close",
@@ -328,8 +328,17 @@ function verifyTranscriptStable(ctx) {
   return true;
 }
 
-export function handleDispatch(argv, env = process.env, opts = {}) {
-  const ctx = parseDispatchContext(argv, env);
+function logDispatchError(ctx, err) {
+  const detail = String(err?.message || err || "unknown")
+    .replace(/\s+/g, " ")
+    .slice(0, 120);
+  logDispatch(
+    ctx,
+    `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} reason=${ctx.reason} worker_error=${detail}`,
+  );
+}
+
+function executeDispatchSteps(ctx, env, opts) {
   const sleep = typeof opts.sleepFn === "function" ? opts.sleepFn : sleepMs;
 
   if (ctx.delaySec > 0 && !waitDuringCompactDelay(ctx, sleep)) return 0;
@@ -346,6 +355,16 @@ export function handleDispatch(argv, env = process.env, opts = {}) {
     `sent conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} reason=${ctx.reason} prompt_check=${promptDetail} rc=${promptRes.status} cmd=${JSON.stringify(ctx.commandText.slice(0, 60))}`,
   );
   return 0;
+}
+
+export function handleDispatch(argv, env = process.env, opts = {}) {
+  const ctx = parseDispatchContext(argv, env);
+  try {
+    return executeDispatchSteps(ctx, env, opts);
+  } catch (err) {
+    logDispatchError(ctx, err);
+    return 0;
+  }
 }
 
 function verifyPreSeamState(ctx) {
@@ -380,26 +399,31 @@ function logSeamRejection(ctx, seamRes) {
 export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
   const ctx = parseDispatchContext(argv, env);
   if (ctx.args["seam-check"] !== "1") return handleDispatch(argv, env, opts);
-  if (!verifyPreSeamState(ctx)) return 0;
+  try {
+    if (!verifyPreSeamState(ctx)) return 0;
 
-  const seamRes = await evaluateSeamDecision(ctx.tpath, env, {
-    fetchFn: opts.fetchFn,
-    baseUrl: opts.baseUrl,
-    timeoutMs: opts.seamTimeoutMs,
-    threshold: resolveSeamThreshold(env),
-  });
-  if (!seamRes.ok || !seamRes.approved) {
-    logSeamRejection(ctx, seamRes);
+    const seamRes = await evaluateSeamDecision(ctx.tpath, env, {
+      fetchFn: opts.fetchFn,
+      baseUrl: opts.baseUrl,
+      timeoutMs: opts.seamTimeoutMs,
+      threshold: resolveSeamThreshold(env),
+    });
+    if (!seamRes.ok || !seamRes.approved) {
+      logSeamRejection(ctx, seamRes);
+      return 0;
+    }
+
+    const phaseTag = seamRes.activePhase ? `,phase=${seamRes.activePhase}` : "";
+    const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold}${phaseTag},ms=${seamRes.latencyMs})`;
+    logDispatch(
+      ctx,
+      `seam_approved conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
+    );
+    const nextArgv = replaceDispatchFlag(argv, "--reason", updatedReason);
+    if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(nextArgv, seamRes);
+    return handleDispatch(nextArgv, env, opts);
+  } catch (err) {
+    logDispatchError(ctx, err);
     return 0;
   }
-
-  const phaseTag = seamRes.activePhase ? `,phase=${seamRes.activePhase}` : "";
-  const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold}${phaseTag},ms=${seamRes.latencyMs})`;
-  logDispatch(
-    ctx,
-    `seam_approved conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
-  );
-  const nextArgv = replaceDispatchFlag(argv, "--reason", updatedReason);
-  if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(nextArgv, seamRes);
-  return handleDispatch(nextArgv, env, opts);
 }

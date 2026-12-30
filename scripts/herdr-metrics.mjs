@@ -55,7 +55,7 @@ function trimLogIfOversized(filePath) {
   if (!fs.existsSync(filePath)) return;
   if (fs.statSync(filePath).size <= 256 * 1024) return;
   const old = fs.readFileSync(filePath, "utf8").split(/\r?\n/).slice(-200);
-  fs.writeFileSync(filePath, `${old.join("\n")}\n`, "utf8");
+  writeFileAtomic(filePath, `${old.join("\n")}\n`);
 }
 
 export function logLine(stateDir, filename, msg) {
