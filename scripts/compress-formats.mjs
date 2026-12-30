@@ -1,4 +1,18 @@
+import {
+  clampFinalCompressedOutput,
+  collectOutwardDiagnosticExcerpts,
+  compressDiffWithHunks,
+  extractMarkdownBreadcrumbs,
+  summarizeOmittedLogLevels,
+} from "./compress-chunks.mjs";
 import { readPluginVersion } from "./host-compat.mjs";
+
+export {
+  collectOutwardDiagnosticExcerpts,
+  compressDiffWithHunks,
+  extractMarkdownBreadcrumbs,
+  summarizeOmittedLogLevels,
+};
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
@@ -41,13 +55,19 @@ const PRIORITY_JSON_KEYS = new Set([
   "end",
 ]);
 
+const FENCE_START_CHARS = new Set([96, 126, 32, 9]);
+
+function isClosingFence(marker, openFence) {
+  return marker[0] === openFence[0] && marker.length >= openFence.length;
+}
+
 function updateFenceState(openFence, line) {
-  const m = /^(`{3,}|~{3,})/.exec(String(line || "").trim());
+  if (!line || !FENCE_START_CHARS.has(line.charCodeAt(0))) return openFence;
+  const m = /^(`{3,}|~{3,})/.exec(line.trim());
   if (!m) return openFence;
   const marker = m[1];
   if (!openFence) return marker[0].repeat(marker.length);
-  if (marker[0] === openFence[0] && marker.length >= openFence.length) return "";
-  return openFence;
+  return isClosingFence(marker, openFence) ? "" : openFence;
 }
 
 export function activeFenceAt(lines, endIdx) {
@@ -68,39 +88,99 @@ export function closeOpenCodeFence(text, initialFence = "") {
   return openFence ? `${body}\n${openFence}` : body;
 }
 
-function isJsonText(trimmed) {
-  const wrappedObj = trimmed.startsWith("{") && trimmed.endsWith("}");
-  const wrappedArr = trimmed.startsWith("[") && trimmed.endsWith("]");
-  if (!wrappedObj && !wrappedArr) return false;
+function splitLinesFast(text) {
+  return text.indexOf("\r") === -1 ? text.split("\n") : text.split(/\r?\n/);
+}
+
+function firstNonWsChar(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c > 32) return text[i];
+  }
+  return "";
+}
+
+function lastNonWsChar(text) {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const c = text.charCodeAt(i);
+    if (c > 32) return text[i];
+  }
+  return "";
+}
+
+function hasMatchingJsonDelimiters(first, last) {
+  if (first === "{") return last === "}";
+  if (first === "[") return last === "]";
+  return false;
+}
+
+function tryParseJsonText(text) {
+  const first = firstNonWsChar(text);
+  if (!hasMatchingJsonDelimiters(first, lastNonWsChar(text))) return { ok: false, value: null };
   try {
-    JSON.parse(trimmed);
-    return true;
+    return { ok: true, value: JSON.parse(text) };
   } catch {
-    return false;
+    return { ok: false, value: null };
   }
 }
 
-function isMarkdownDocument(trimmed) {
-  if (DIAGNOSTIC_LINE_RE.test(trimmed)) return false;
+function isHeadingLine(line) {
+  return line.charCodeAt(0) === 35 && /^#{1,4}\s+\S/.test(line);
+}
+
+function countMarkdownHeadings(lines, scanLimit) {
   let openFence = "";
   let h1Count = 0;
   let subHeadingCount = 0;
-  for (const line of trimmed.split(/\r?\n/)) {
+  for (let i = 0; i < scanLimit; i += 1) {
+    const line = lines[i];
     const nextFence = updateFenceState(openFence, line);
     if (nextFence !== openFence) {
       openFence = nextFence;
       continue;
     }
-    if (openFence) continue;
+    if (openFence || line.charCodeAt(0) !== 35) continue;
     if (/^#{2,4}\s+\S/.test(line)) subHeadingCount += 1;
     else if (/^#\s+\S/.test(line)) h1Count += 1;
   }
-  return subHeadingCount >= 2 && h1Count + subHeadingCount >= 3;
+  return { h1Count, subHeadingCount };
 }
 
-function isDiffText(trimmed) {
-  if (/^diff --git /m.test(trimmed)) return true;
-  return /^--- a\//m.test(trimmed) && /^\+\+\+ b\//m.test(trimmed);
+function hasNonHeadingDiagnostic(lines, scanLimit) {
+  let openFence = "";
+  for (let i = 0; i < scanLimit; i += 1) {
+    const line = lines[i];
+    const nextFence = updateFenceState(openFence, line);
+    if (nextFence !== openFence) {
+      openFence = nextFence;
+      continue;
+    }
+    if (openFence || isHeadingLine(line)) continue;
+    if (DIAGNOSTIC_LINE_RE.test(line)) return true;
+  }
+  return false;
+}
+
+function isMarkdownDocumentLines(lines) {
+  if (lines.length < 3) return false;
+  const scanLimit = Math.min(lines.length, 4_000);
+  const { h1Count, subHeadingCount } = countMarkdownHeadings(lines, scanLimit);
+  if (subHeadingCount < 2 || h1Count + subHeadingCount < 3) return false;
+  return !hasNonHeadingDiagnostic(lines, scanLimit);
+}
+
+function isDiffLines(lines) {
+  let hasMinus = false;
+  let hasPlus = false;
+  const scanLimit = Math.min(lines.length, 400);
+  for (let i = 0; i < scanLimit; i += 1) {
+    const ln = lines[i];
+    if (ln.startsWith("diff --git ")) return true;
+    if (ln.startsWith("--- a/")) hasMinus = true;
+    else if (ln.startsWith("+++ b/")) hasPlus = true;
+    if (hasMinus && hasPlus) return true;
+  }
+  return false;
 }
 
 function matchGrepLine(ln) {
@@ -111,25 +191,32 @@ function matchGrepLine(ln) {
   return m;
 }
 
-function isGrepText(trimmed) {
-  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim() !== "");
-  if (lines.length < 12) return false;
-  const sample = lines.slice(0, 60);
+function isGrepLines(lines) {
+  let nonEmpty = 0;
   let matched = 0;
-  for (const ln of sample) {
+  for (let i = 0; i < lines.length && nonEmpty < 60; i += 1) {
+    const ln = lines[i];
+    if (!ln?.trim()) continue;
+    nonEmpty += 1;
     if (matchGrepLine(ln)) matched += 1;
   }
-  return matched / sample.length >= 0.6;
+  return nonEmpty >= 12 && matched / nonEmpty >= 0.6;
+}
+
+function classifyLinesFast(rawText, lines) {
+  if (!firstNonWsChar(rawText)) return { kind: "flat", parsedJson: null };
+  const jsonRes = tryParseJsonText(rawText);
+  if (jsonRes.ok) return { kind: "json", parsedJson: jsonRes.value };
+  if (isDiffLines(lines)) return { kind: "diff", parsedJson: null };
+  if (isGrepLines(lines)) return { kind: "grep", parsedJson: null };
+  if (isMarkdownDocumentLines(lines)) return { kind: "markdown", parsedJson: null };
+  return { kind: "log", parsedJson: null };
 }
 
 export function classifyOutputKind(text) {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed) return "flat";
-  if (isJsonText(trimmed)) return "json";
-  if (isDiffText(trimmed)) return "diff";
-  if (isGrepText(trimmed)) return "grep";
-  if (isMarkdownDocument(trimmed)) return "markdown";
-  return "log";
+  const raw = String(text ?? "");
+  if (!firstNonWsChar(raw)) return "flat";
+  return classifyLinesFast(raw, splitLinesFast(raw)).kind;
 }
 
 function isJsonPrimitive(val) {
@@ -221,9 +308,9 @@ function unwrapMcpTextEnvelope(parsed) {
   return blocks.map((b) => tryParseJsonBlock(b.text));
 }
 
-function compressJsonPayload(text, maxChars) {
+function compressJsonPayload(text, maxChars, parsedInput = null) {
   try {
-    const parsed = unwrapMcpTextEnvelope(JSON.parse(text.trim()));
+    const parsed = unwrapMcpTextEnvelope(parsedInput ?? JSON.parse(text.trim()));
     const skeleton = summarizeJsonValue(parsed, 0, 3);
     return formatBoundedJsonSkeleton(skeleton, maxChars);
   } catch {
@@ -286,89 +373,8 @@ function compressGrepPayload(lines, maxChars) {
   return out.join("\n");
 }
 
-function pushBoundedSample(list, ln, limit) {
-  if (list.length < limit) list.push(ln.slice(0, 140));
-}
-
-function recordDiffLine(current, ln) {
-  if (ln.startsWith("@@ ")) {
-    if (current.hunks.length < 4) current.hunks.push(ln.slice(0, 120));
-    return;
-  }
-  if (ln.startsWith("+") && !ln.startsWith("+++")) {
-    current.added += 1;
-    pushBoundedSample(current.sample, ln, 6);
-    return;
-  }
-  if (ln.startsWith("-") && !ln.startsWith("---")) {
-    current.removed += 1;
-    pushBoundedSample(current.sample, ln, 6);
-  }
-}
-
-function isNewDiffFileLine(ln, hasCurrent) {
-  if (ln.startsWith("diff --git ")) return true;
-  return !hasCurrent && ln.startsWith("+++ b/");
-}
-
-function parseDiffFiles(lines) {
-  const files = [];
-  let current = null;
-  for (let i = 0; i < lines.length; i += 1) {
-    const ln = lines[i];
-    if (isNewDiffFileLine(ln, Boolean(current))) {
-      current = { header: ln, lineNo: i + 1, added: 0, removed: 0, hunks: [], sample: [] };
-      files.push(current);
-    } else if (current) {
-      recordDiffLine(current, ln);
-    }
-  }
-  return files;
-}
-
-function formatDiffFileBlock(f) {
-  const blockLines = [`L${f.lineNo}: ${f.header} (+${f.added}/-${f.removed})`];
-  for (const h of f.hunks) blockLines.push(`  ${h}`);
-  for (const s of f.sample.slice(0, 4)) blockLines.push(`  ${s}`);
-  return blockLines.join("\n");
-}
-
 function compressDiffPayload(lines, maxChars) {
-  const files = parseDiffFiles(lines);
-  if (files.length === 0) return null;
-  const budget = Math.max(1500, Math.floor(maxChars * 0.85));
-  const out = [`[Diff digest: ${files.length} file(s)]`];
-  let used = out[0].length;
-  for (const f of files) {
-    const block = formatDiffFileBlock(f);
-    if (used + block.length + 1 > budget) {
-      out.push(`... [+${files.length - (out.length - 1)} more file(s) omitted; inspect full log]`);
-      break;
-    }
-    out.push(block);
-    used += block.length + 1;
-  }
-  return out.join("\n");
-}
-
-function extractMarkdownHeadings(lines, outlineCap) {
-  const headings = [];
-  let outlineChars = 0;
-  let openFence = "";
-  for (let i = 0; i < lines.length; i += 1) {
-    const nextFence = updateFenceState(openFence, lines[i]);
-    if (nextFence !== openFence) {
-      openFence = nextFence;
-      continue;
-    }
-    if (openFence || !/^#{1,4}\s+\S/.test(lines[i])) continue;
-    const entry = `L${i + 1}: ${lines[i].trim().slice(0, 100)}`;
-    if (outlineChars + entry.length + 1 > outlineCap && headings.length > 0) break;
-    headings.push(entry);
-    outlineChars += entry.length + 1;
-    if (headings.length >= 25) break;
-  }
-  return headings;
+  return compressDiffWithHunks(lines, maxChars);
 }
 
 function selectHeadLines(lines, maxCount, charBudget) {
@@ -401,45 +407,14 @@ function selectTailLines(lines, floorIdx, charBudget) {
 
 function compressMarkdownPayload(lines, maxChars) {
   const budget = Math.max(1200, Math.floor(maxChars * 0.8));
-  const headings = extractMarkdownHeadings(lines, Math.max(300, Math.floor(budget * 0.4)));
+  const headings = extractMarkdownBreadcrumbs(lines, Math.max(300, Math.floor(budget * 0.42)), updateFenceState);
   const outline = `[Markdown outline (${headings.length} headings)]\n${headings.join("\n")}`;
   const remaining = Math.max(250, budget - outline.length - 60);
-  const head = selectHeadLines(lines, 25, Math.floor(remaining * 0.6));
+  const head = selectHeadLines(lines, 25, Math.floor(remaining * 0.58));
   const tailFloor = Math.max(head.lines.length, lines.length - 15);
   const tail = selectTailLines(lines, tailFloor, Math.floor(remaining * 0.35));
   const tailFence = activeFenceAt(lines, tail.startIdx);
   return `${outline}\n\n[Head]\n${closeOpenCodeFence(head.lines.join("\n"))}\n\n[Tail]\n${closeOpenCodeFence(tail.lines.join("\n"), tailFence)}`;
-}
-
-function formatDiagnosticEntry(lineNo, ln) {
-  const clipped = ln.length > 260 ? `${ln.slice(0, 257)}...` : ln;
-  return `L${lineNo}: ${clipped}`;
-}
-
-function collectMatchingLines(lines, range, limits, pattern) {
-  const kept = [];
-  const seen = new Set();
-  let chars = 0;
-  for (let i = range.start; i < range.end; i += 1) {
-    const ln = lines[i];
-    if (!pattern.test(ln)) continue;
-    const trimmed = ln.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    const entry = formatDiagnosticEntry(i + 1, ln);
-    if (chars + entry.length + 1 > limits.diagCap && kept.length > 0) break;
-    kept.push(entry);
-    chars += entry.length + 1;
-    if (kept.length >= limits.maxDiag) break;
-  }
-  return { lines: kept, chars };
-}
-
-function collectDiagnosticLines(lines, range, diagCap, maxDiag) {
-  const limits = { diagCap, maxDiag };
-  const errors = collectMatchingLines(lines, range, limits, DIAGNOSTIC_LINE_RE);
-  if (errors.lines.length > 0) return errors;
-  return collectMatchingLines(lines, range, limits, WARNING_LINE_RE);
 }
 
 function pushClippedFallback(fitted, textBlk, blockBudget) {
@@ -465,10 +440,15 @@ function fitDecisionBlocks(decisionBlocks, blockBudget) {
   return fitted;
 }
 
-function appendMiddleSummary(parts, omittedCount, diagLines, fitted) {
+function appendMiddleSummary(parts, summary) {
+  const { omittedCount, levelSummary, diag, fitted } = summary;
   parts.push(`\n... [${omittedCount.toLocaleString("en-US")} middle lines omitted] ...`);
-  if (diagLines.length > 0) {
-    parts.push(`[Key diagnostic lines (${diagLines.length})]\n${diagLines.join("\n")}`);
+  if (levelSummary) parts.push(levelSummary);
+  if (diag.blocks.length > 0) {
+    const label = diag.expanded
+      ? `[Key diagnostic excerpts (${diag.anchorCount} hits, ${diag.blocks.length} window(s))]`
+      : `[Key diagnostic lines (${diag.anchorCount})]`;
+    parts.push(`${label}\n${diag.blocks.join("\n---\n")}`);
   }
   if (fitted.length > 0) {
     parts.push(`[Key middle blocks (Decision 2, ${fitted.length})]\n${fitted.join("\n---\n")}`);
@@ -483,15 +463,22 @@ function compressLogPayload(lines, opts) {
 
   const omittedStart = head.lines.length;
   const omittedEnd = lines.length - tail.lines.length;
-  const diagCap = Math.max(400, hardCap - head.chars - tail.chars - 120);
-  const diag = collectDiagnosticLines(lines, { start: omittedStart, end: omittedEnd }, diagCap, opts.maxDiag);
+  const middleRange = { start: omittedStart, end: omittedEnd };
+  const diagCap = Math.max(400, hardCap - head.chars - tail.chars - 160);
+  const diag = collectOutwardDiagnosticExcerpts(lines, middleRange, {
+    diagCap,
+    maxDiag: opts.maxDiag,
+    errorRe: DIAGNOSTIC_LINE_RE,
+    warningRe: WARNING_LINE_RE,
+  });
 
   const parts = [closeOpenCodeFence(head.lines.join("\n"))];
   const actualOmitted = Math.max(0, omittedEnd - omittedStart);
   if (actualOmitted > 0) {
-    const blockBudget = Math.max(0, hardCap - head.chars - tail.chars - diag.chars - 180);
+    const levelSummary = summarizeOmittedLogLevels(lines, middleRange);
+    const blockBudget = Math.max(0, hardCap - head.chars - tail.chars - diag.chars - levelSummary.length - 180);
     const fitted = fitDecisionBlocks(opts.decisionBlocks, blockBudget);
-    appendMiddleSummary(parts, actualOmitted, diag.lines, fitted);
+    appendMiddleSummary(parts, { omittedCount: actualOmitted, levelSummary, diag, fitted });
   }
   if (tail.lines.length > 0) {
     const tailFence = activeFenceAt(lines, omittedEnd);
@@ -507,11 +494,11 @@ function compressFlatText(text, maxChars) {
   return `${text.slice(0, headBudget)}\n... [${omitted.toLocaleString("en-US")} chars omitted] ...\n${text.slice(-tailBudget)}`;
 }
 
-function buildStructuredBody(kind, text, lines, maxChars) {
-  if (kind === "json") return compressJsonPayload(text, maxChars);
-  if (kind === "diff") return compressDiffPayload(lines, maxChars);
-  if (kind === "grep") return compressGrepPayload(lines, maxChars);
-  if (kind === "markdown") return compressMarkdownPayload(lines, maxChars);
+function buildStructuredBody(classified, text, lines, maxChars) {
+  if (classified.kind === "json") return compressJsonPayload(text, maxChars, classified.parsedJson);
+  if (classified.kind === "diff") return compressDiffPayload(lines, maxChars);
+  if (classified.kind === "grep") return compressGrepPayload(lines, maxChars);
+  if (classified.kind === "markdown") return compressMarkdownPayload(lines, maxChars);
   return null;
 }
 
@@ -531,15 +518,14 @@ export function compressToolResult(rawText, opts = {}) {
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   if (text.length <= maxChars) return null;
 
-  const lines = text.split(/\r?\n/);
-  const body =
-    buildStructuredBody(classifyOutputKind(text), text, lines, maxChars) ||
-    buildFallbackBody(text, lines, opts, maxChars);
+  const lines = splitLinesFast(text);
+  const classified = classifyLinesFast(text, lines);
+  const body = buildStructuredBody(classified, text, lines, maxChars) || buildFallbackBody(text, lines, opts, maxChars);
 
   const savedPct = Math.max(0, Math.round((1 - body.length / text.length) * 100));
   const spillNote = opts.spillPath ? ` Full log: ${opts.spillPath}` : "";
   const header = `[Compressed by workflow-hygiene@${PLUGIN_VERSION}: ${text.length.toLocaleString("en-US")} chars / ${lines.length.toLocaleString("en-US")} lines -> ${body.length.toLocaleString("en-US")} chars (-${savedPct}%).${spillNote}]`;
-  const finalText = `${header}\n${body}`;
+  const finalText = clampFinalCompressedOutput(header, body, maxChars, closeOpenCodeFence);
 
   // Never overwrite unless we actually achieve meaningful reduction (>= 15%)
   return finalText.length >= Math.floor(text.length * 0.85) ? null : finalText;
