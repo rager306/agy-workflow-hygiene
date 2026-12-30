@@ -183,7 +183,7 @@ function resolveDecisionCredentials(raw, env, home) {
 function parseSharedTimeout(raw) {
   const val = Number(raw?.timeoutMs);
   if (!Number.isFinite(val)) return null;
-  if (val < 500 || val > 30_000) return null;
+  if (val < 300 || val > 30_000) return null;
   return Math.floor(val);
 }
 

@@ -43,12 +43,13 @@ export function redactForDecision(input) {
     "[REDACTED_PRIVATE_KEY]",
   );
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, "$1 [REDACTED_TOKEN]");
+  out = out.replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@");
   out = out.replace(
-    /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|AIza|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
+    /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|AIza|AKIA|ASIA|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
     "[REDACTED_KEY]",
   );
   out = out.replace(
-    /\b(ANTIGRAVITY_CSRF_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|CLIENT[_-]?SECRET|PASSWORD|PASSWD|SECRET[_-]?KEY)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,
+    /\b(ANTIGRAVITY_CSRF_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|TYPESAFE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|CLIENT[_-]?SECRET|PASSWORD|PASSWD|SECRET[_-]?KEY)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,
     "$1$2[REDACTED]",
   );
   out = out.replace(/\b[A-Za-z0-9_-]{28,}\b/g, (tok) => {
