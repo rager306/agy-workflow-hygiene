@@ -2,6 +2,16 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.23.0] - 2026-12-30
+
+### Added
+- **Format-aware chunk-boundary folding & outward-expanding diagnostic excerpts (`scripts/compress-chunks.mjs`, `scripts/compress-formats.mjs`):**
+  - Hierarchical Markdown heading breadcrumbs (`# H1 > ## H2 > ### H3`) in `[Markdown outline (...)]` while skipping fenced code blocks.
+  - Per-hunk unified diff folding (`@@ ... @@ (+X/-Y)` with bounded per-hunk samples and omitted hunk counts) so multi-hunk diffs preserve structure without starving sibling files.
+  - Timestamp/level structured log-block tally (`[Omitted log blocks: ERROR=..., WARN=..., INFO=...]`) and line-aligned outward-expanding diagnostic excerpts that retain stack traces, compiler pointers, and continuation frames around middle error/warning anchors while merging overlapping windows.
+  - Strict char and UTF-8 byte clamping (`< 6 KiB` at default `DEFAULT_MAX_CHARS = 6000`) preserving the spill pointer header, plus single-split fast classification keeping `<= 2 MiB` payloads well below `20 ms` synchronous CPU with `0` MCP tools and `0` npm dependencies.
+  - Clean-room Node `>= 20` ESM implementation (chunk-boundary folding and outward line-aligned excerpt expansion conceptually inspired by `Domush/antigravity-plugin-context-mode`, MIT).
+
 ## [2.22.0] - 2026-12-30
 
 ### Fixed
