@@ -2,6 +2,14 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.24.0] - 2026-12-30
+
+### Added
+- **`herdr-core` (`$HC_TERMINAL_ID`) auto-`/compact` & `compact-seam` parity (`scripts/herdr-compact-hook.mjs`, `scripts/herdr-dispatch.mjs`, `skills/compact-seam/scripts/request-compact.mjs`):**
+  - When `HC_TERMINAL_ID` is set and `HERDR_PANE_ID` is absent, enables `PreInvocation` context guards, `Stop` threshold/explicit auto-`/compact`, and `request-compact.mjs` via `herdr-core` (`HC_BIN_PATH`, falling back to `hc`).
+  - Verifies OSC 7501 idle readiness via `hc get <id> --json` (`status.app === "antigravity"`, `status.state` in `["idle", "done"]`, with `hc wait --timeout 15` fallback), checks empty prompt safety via `hc read --lines 30 <id>` + `isPromptReadyAndEmpty`, and dispatches via `hc send <id> <cmd>` (`shell: false`).
+  - Keeps existing `herdr 0.9.5` (`HERDR_ENV=1` + `HERDR_PANE_ID`) flow 100% intact.
+
 ## [2.23.0] - 2026-12-30
 
 ### Added

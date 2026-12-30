@@ -16,6 +16,22 @@ import {
   writeFileAtomic,
 } from "../../../scripts/host-compat.mjs";
 
+function resolveCompactTarget(env) {
+  const herdrPane = String(env.HERDR_PANE_ID || "").trim();
+  if (env.HERDR_ENV === "1" && herdrPane) return { targetId: herdrPane, backend: "herdr" };
+  const hcId = String(env.HC_TERMINAL_ID || "").trim();
+  if (hcId) return { targetId: hcId, backend: "hc" };
+  return null;
+}
+
+function buildCompactCmd(useInstructions, continueMsg) {
+  const cont = continueMsg.replace(/\r?\n+/g, " ").trim();
+  const parts = [];
+  if (useInstructions) parts.push(DEFAULT_COMPACT_INSTRUCTIONS);
+  if (cont) parts.push(cont);
+  return parts.length > 0 ? `/compact ${parts.join(" ")}` : "/compact";
+}
+
 export function runRequestCompact(argv, env = process.env) {
   let continueMsg = "";
   let reason = "milestone";
@@ -74,21 +90,20 @@ export function runRequestCompact(argv, env = process.env) {
     };
   }
 
-  if (env.HERDR_ENV !== "1" || !env.HERDR_PANE_ID) {
+  const target = resolveCompactTarget(env);
+  if (!target) {
     return {
       code: 1,
-      stderr: "error: not running inside a Herdr-managed pane (HERDR_ENV=1 and HERDR_PANE_ID required)\n",
+      stderr:
+        "error: not running inside a Herdr or herdr-core terminal (HERDR_ENV=1 + HERDR_PANE_ID or HC_TERMINAL_ID required)\n",
     };
   }
 
-  const cont = continueMsg.replace(/\r?\n+/g, " ").trim();
-  const suffixParts = [];
-  if (useInstructions) suffixParts.push(DEFAULT_COMPACT_INSTRUCTIONS);
-  if (cont) suffixParts.push(cont);
-  const command = suffixParts.length > 0 ? `/compact ${suffixParts.join(" ")}` : "/compact";
+  const command = buildCompactCmd(useInstructions, continueMsg);
   const payload = {
     conversation_id: convId,
-    pane_id: env.HERDR_PANE_ID,
+    pane_id: target.targetId,
+    backend: target.backend,
     command,
     reason,
     requested_at: Date.now() / 1000,

@@ -10,8 +10,10 @@ import { evaluateSeamDecision, resolveSeamThreshold } from "./seam-decision.mjs"
 
 const DISPATCH_SETTLE_MS = 600;
 const DISPATCH_WAIT_TIMEOUT_MS = 15_000;
+const DISPATCH_WAIT_TIMEOUT_SEC = 15;
 const DISPATCH_WAIT_PROC_MS = 20_000;
 const DISPATCH_READ_LINES = 30;
+const IDLE_STATES = new Set(["idle", "done"]);
 
 export const OVERLAY_MARKERS = [
   "esc Close",
@@ -94,14 +96,29 @@ export function isPromptReadyAndEmpty(screenText) {
   return classifySinglePromptLine(bodyLines[0]);
 }
 
-function runHerdr(args, timeoutMs = 10_000, env = process.env) {
-  const herdrBin = env.HERDR_BIN_PATH || "herdr";
-  return spawnSync(herdrBin, args, {
+function runBin(bin, args, execOpts) {
+  const spawnFn = typeof execOpts.spawnFn === "function" ? execOpts.spawnFn : spawnSync;
+  return spawnFn(bin, args, {
     encoding: "utf8",
-    timeout: timeoutMs,
-    env,
+    timeout: execOpts.timeoutMs,
+    env: execOpts.env,
+    shell: false,
     windowsHide: true,
   });
+}
+
+function runHerdr(args, timeoutMs = 10_000, env = process.env, spawnFn = null) {
+  const herdrBin = env.HERDR_BIN_PATH || "herdr";
+  return runBin(herdrBin, args, { timeoutMs, env, spawnFn });
+}
+
+function runHc(args, timeoutMs = 10_000, env = process.env, spawnFn = null) {
+  const primary = env.HC_BIN_PATH || "herdr-core";
+  const res = runBin(primary, args, { timeoutMs, env, spawnFn });
+  if (!env.HC_BIN_PATH && res?.error?.code === "ENOENT") {
+    return runBin("hc", args, { timeoutMs, env, spawnFn });
+  }
+  return res;
 }
 
 function sleepMs(ms) {
@@ -165,12 +182,26 @@ function parseIntOrZero(raw) {
   return Number.parseInt(raw || "0", 10) || 0;
 }
 
+function hasHerdrPaneEnv(env) {
+  return env.HERDR_ENV === "1" && Boolean(String(env.HERDR_PANE_ID || "").trim());
+}
+
+function resolveDispatchBackend(args, env) {
+  const explicit = String(args.backend || "")
+    .trim()
+    .toLowerCase();
+  if (explicit === "hc" || explicit === "herdr") return explicit;
+  if (hasHerdrPaneEnv(env)) return "herdr";
+  return String(env.HC_TERMINAL_ID || "").trim() ? "hc" : "herdr";
+}
+
 function parseDispatchContext(argv, env) {
   const args = parseDispatchArgs(argv);
   const { stateDir } = resolveDataDirs(env);
   return {
     args,
     stateDir,
+    backend: resolveDispatchBackend(args, env),
     paneId: args.pane || "",
     convId: args.conv || "",
     tpath: args.transcript || "",
@@ -232,11 +263,12 @@ function waitDuringCompactDelay(ctx, sleep) {
   return true;
 }
 
-function waitForHerdrIdle(ctx, env) {
+function waitForHerdrIdle(ctx, env, spawnFn) {
   const waitRes = runHerdr(
     ["agent", "wait", ctx.paneId, "--until", "idle", "--until", "done", "--timeout", String(DISPATCH_WAIT_TIMEOUT_MS)],
     DISPATCH_WAIT_PROC_MS,
     env,
+    spawnFn,
   );
   if (waitRes.status === 0) return true;
   logDispatch(
@@ -246,8 +278,8 @@ function waitForHerdrIdle(ctx, env) {
   return false;
 }
 
-function fetchHerdrAgentInfo(ctx, env) {
-  const getRes = runHerdr(["agent", "get", ctx.paneId], 5_000, env);
+function fetchHerdrAgentInfo(ctx, env, spawnFn) {
+  const getRes = runHerdr(["agent", "get", ctx.paneId], 5_000, env, spawnFn);
   if (getRes.status !== 0) {
     logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} agent_get_failed`);
     return null;
@@ -264,12 +296,12 @@ function isMismatchedSession(sessId, convId) {
   return typeof sessId === "string" && Boolean(sessId) && sessId !== convId;
 }
 
-function inspectHerdrAgent(ctx, env) {
-  if (!waitForHerdrIdle(ctx, env)) return false;
-  const agent = fetchHerdrAgentInfo(ctx, env);
+function inspectHerdrAgent(ctx, env, spawnFn) {
+  if (!waitForHerdrIdle(ctx, env, spawnFn)) return false;
+  const agent = fetchHerdrAgentInfo(ctx, env, spawnFn);
   if (!agent) return false;
 
-  if (agent.agent !== "agy" || !["idle", "done"].includes(agent.agent_status)) {
+  if (agent.agent !== "agy" || !IDLE_STATES.has(agent.agent_status)) {
     logDispatch(
       ctx,
       `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} agent=${agent.agent} status=${agent.agent_status}`,
@@ -287,14 +319,92 @@ function inspectHerdrAgent(ctx, env) {
   return true;
 }
 
-function verifyPromptReady(ctx, env) {
-  const readRes = runHerdr(
+function fetchHcTerminalInfo(ctx, env, spawnFn) {
+  const getRes = runHc(["get", ctx.paneId, "--json"], 5_000, env, spawnFn);
+  if (getRes.status !== 0) {
+    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_get_failed`);
+    return null;
+  }
+  try {
+    return JSON.parse(stripBom(getRes.stdout || "{}"));
+  } catch {
+    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_invalid_json`);
+    return null;
+  }
+}
+
+function readHcStatus(info) {
+  const st = info && typeof info.status === "object" ? info.status : null;
+  return {
+    app: st ? String(st.app || "").toLowerCase() : "",
+    state: st ? String(st.state || "").toLowerCase() : "",
+  };
+}
+
+function isHcTerminalLive(info) {
+  return !info.state || info.state === "live";
+}
+
+function isHcAntigravityIdle(info) {
+  if (!info || !isHcTerminalLive(info)) return false;
+  const st = readHcStatus(info);
+  return st.app === "antigravity" && IDLE_STATES.has(st.state);
+}
+
+function waitForHcIdle(ctx, env, spawnFn) {
+  const waitRes = runHc(
+    ["wait", "--timeout", String(DISPATCH_WAIT_TIMEOUT_SEC), ctx.paneId],
+    DISPATCH_WAIT_PROC_MS,
+    env,
+    spawnFn,
+  );
+  if (waitRes.status === 0) return true;
+  logDispatch(
+    ctx,
+    `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} reason=${ctx.reason} hc_wait_failed rc=${waitRes.status}`,
+  );
+  return false;
+}
+
+function logHcNotIdle(ctx, info) {
+  const st = readHcStatus(info);
+  logDispatch(
+    ctx,
+    `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_not_idle app=${st.app} state=${st.state}`,
+  );
+}
+
+function inspectHcTerminal(ctx, env, spawnFn) {
+  const info = fetchHcTerminalInfo(ctx, env, spawnFn);
+  if (!info) return false;
+  if (isHcAntigravityIdle(info)) return true;
+  if (!isHcTerminalLive(info)) {
+    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_not_live state=${info.state}`);
+    return false;
+  }
+  if (!waitForHcIdle(ctx, env, spawnFn)) return false;
+  const recheck = fetchHcTerminalInfo(ctx, env, spawnFn);
+  if (isHcAntigravityIdle(recheck)) return true;
+  logHcNotIdle(ctx, recheck);
+  return false;
+}
+
+function readTerminalScreen(ctx, env, spawnFn) {
+  if (ctx.backend === "hc") {
+    return runHc(["read", "--lines", String(DISPATCH_READ_LINES), ctx.paneId], 5_000, env, spawnFn);
+  }
+  return runHerdr(
     ["agent", "read", ctx.paneId, "--source", "visible", "--lines", String(DISPATCH_READ_LINES)],
     5_000,
     env,
+    spawnFn,
   );
+}
+
+function verifyPromptReady(ctx, env, spawnFn) {
+  const readRes = readTerminalScreen(ctx, env, spawnFn);
   if (readRes.status !== 0) {
-    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} agent_read_failed`);
+    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} ${ctx.backend}_read_failed`);
     return null;
   }
   const [okPrompt, promptDetail] = isPromptReadyAndEmpty(readRes.stdout || "");
@@ -338,21 +448,33 @@ function logDispatchError(ctx, err) {
   );
 }
 
+function sendCompactCommand(ctx, env, spawnFn) {
+  if (ctx.backend === "hc") {
+    return runHc(["send", ctx.paneId, ctx.commandText], 10_000, env, spawnFn);
+  }
+  return runHerdr(["agent", "prompt", ctx.paneId, ctx.commandText], 10_000, env, spawnFn);
+}
+
+function inspectTargetTerminal(ctx, env, spawnFn) {
+  return ctx.backend === "hc" ? inspectHcTerminal(ctx, env, spawnFn) : inspectHerdrAgent(ctx, env, spawnFn);
+}
+
 function executeDispatchSteps(ctx, env, opts) {
   const sleep = typeof opts.sleepFn === "function" ? opts.sleepFn : sleepMs;
+  const spawnFn = typeof opts.spawnFn === "function" ? opts.spawnFn : null;
 
   if (ctx.delaySec > 0 && !waitDuringCompactDelay(ctx, sleep)) return 0;
   sleep(DISPATCH_SETTLE_MS);
-  if (!inspectHerdrAgent(ctx, env)) return 0;
-  const promptDetail = verifyPromptReady(ctx, env);
+  if (!inspectTargetTerminal(ctx, env, spawnFn)) return 0;
+  const promptDetail = verifyPromptReady(ctx, env, spawnFn);
   if (promptDetail === null) return 0;
   if (!verifyTranscriptStable(ctx)) return 0;
 
-  const promptRes = runHerdr(["agent", "prompt", ctx.paneId, ctx.commandText], 10_000, env);
+  const promptRes = sendCompactCommand(ctx, env, spawnFn);
   if (promptRes.status === 0) clearFileSafe(ctx.requestFile);
   logDispatch(
     ctx,
-    `sent conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} reason=${ctx.reason} prompt_check=${promptDetail} rc=${promptRes.status} cmd=${JSON.stringify(ctx.commandText.slice(0, 60))}`,
+    `sent conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} backend=${ctx.backend} reason=${ctx.reason} prompt_check=${promptDetail} rc=${promptRes.status} cmd=${JSON.stringify(ctx.commandText.slice(0, 60))}`,
   );
   return 0;
 }

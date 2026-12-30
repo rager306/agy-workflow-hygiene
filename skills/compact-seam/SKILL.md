@@ -5,7 +5,7 @@ description: >-
   end of the current Antigravity turn inside a Herdr-managed pane. Use at clean
   milestone seams (e.g., right after merging a PR wave or finishing an independent
   phase) when context is high.
-compatibility: Requires Node.js >= 20 and a Herdr-managed Antigravity CLI pane (HERDR_ENV=1).
+compatibility: Requires Node.js >= 20 and a Herdr (HERDR_ENV=1 + HERDR_PANE_ID) or herdr-core (HC_TERMINAL_ID) Antigravity CLI terminal.
 ---
 
 # Compact Seam (Herdr Self-Compact)

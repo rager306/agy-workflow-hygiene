@@ -156,12 +156,23 @@ function maybeInjectCheckpointLedger(ctx) {
   return { step: systemStep(buildPostCompactionLedgerMessage(payload, tpath, lastCkpt)), dirty: true };
 }
 
+function resolveManagedTerminal(env) {
+  const herdrPane = String(env.HERDR_PANE_ID || "").trim();
+  if (env.HERDR_ENV === "1" && herdrPane) return { backend: "herdr", targetId: herdrPane };
+  const hcId = String(env.HC_TERMINAL_ID || "").trim();
+  if (hcId) return { backend: "hc", targetId: hcId };
+  return null;
+}
+
+function isManagedTerminalEnv(env) {
+  return env.HERDR_ENV === "1" || Boolean(String(env.HC_TERMINAL_ID || "").trim());
+}
+
 function buildSoftYieldMessage(activeK, threshK, env) {
   const limitK = Math.trunc(resolveMidTurnLimit(env) / 1000);
-  const tail =
-    env.HERDR_ENV === "1"
-      ? `Finish the current atomic step and end your turn cleanly so Herdr Stop auto-\`/compact\` runs before the ${limitK}K mid-turn compaction limit.`
-      : `Finish the current atomic step and suggest \`/compact\` or a handoff before hitting the ${limitK}K mid-turn compaction limit.`;
+  const tail = isManagedTerminalEnv(env)
+    ? `Finish the current atomic step and end your turn cleanly so Herdr Stop auto-\`/compact\` runs before the ${limitK}K mid-turn compaction limit.`
+    : `Finish the current atomic step and suggest \`/compact\` or a handoff before hitting the ${limitK}K mid-turn compaction limit.`;
   return `[Context Boundary] Active context reached ${activeK}K / ${threshK}K tokens. ${tail}`;
 }
 
@@ -171,7 +182,7 @@ function isWarningSuppressed(metrics, compactCmd) {
 }
 
 function isHerdrGuardDue(activeTokens, threshold, env) {
-  if (env.HERDR_ENV !== "1") return false;
+  if (!isManagedTerminalEnv(env)) return false;
   return activeTokens >= Math.trunc(threshold * WARNING_THRESHOLD_RATIO);
 }
 
@@ -386,7 +397,7 @@ function resolveStopDispatchPlan(ctx) {
 }
 
 function isEligibleStopPayload(payload, env) {
-  if (env.HERDR_ENV !== "1" || !String(env.HERDR_PANE_ID || "").trim()) return false;
+  if (!resolveManagedTerminal(env)) return false;
   if (payload?.fullyIdle !== true || payload?.terminationReason !== "NO_TOOL_CALL") return false;
   return !isSubagentPayload(payload);
 }
@@ -398,7 +409,7 @@ function isPendingCompactTurn(payload, metrics) {
 }
 
 function buildDispatchArgv(ctx) {
-  const { paneId, convId, tpath, metrics, dispatchGen, plan } = ctx;
+  const { paneId, backend, convId, tpath, metrics, dispatchGen, plan } = ctx;
   return [
     fileURLToPath(import.meta.url),
     "dispatch",
@@ -418,6 +429,7 @@ function buildDispatchArgv(ctx) {
     plan.commandText,
     "--reason",
     plan.reason,
+    ...(backend === "hc" ? ["--backend", "hc"] : []),
     ...(plan.delaySec > 0 ? ["--delay-sec", String(plan.delaySec)] : []),
     ...(plan.seamCheck ? ["--seam-check", "1"] : []),
     ...(plan.requestFile ? ["--request-file", plan.requestFile] : []),
@@ -473,7 +485,8 @@ export function handleStop(payload, env = process.env, opts = {}) {
   const id = resolveHookIdentity(payload);
   if (!id) return {};
 
-  const paneId = String(env.HERDR_PANE_ID || "").trim();
+  const term = resolveManagedTerminal(env);
+  const paneId = term.targetId;
   const { stateDir, requestDir } = resolveDataDirs(env);
   const { state, metrics } = syncStopMetricsState(stateDir, id.convId, id.tpath);
   if (isPendingCompactTurn(payload, metrics)) {
@@ -497,7 +510,15 @@ export function handleStop(payload, env = process.env, opts = {}) {
   const dispatchGen = recordStopDispatchState(state, metrics, plan, nowSec);
   saveConvState(stateDir, id.convId, state);
   launchDispatchWorker(
-    buildDispatchArgv({ paneId, convId: id.convId, tpath: id.tpath, metrics, dispatchGen, plan }),
+    buildDispatchArgv({
+      paneId,
+      backend: term.backend,
+      convId: id.convId,
+      tpath: id.tpath,
+      metrics,
+      dispatchGen,
+      plan,
+    }),
     env,
     opts,
   );
@@ -505,7 +526,7 @@ export function handleStop(payload, env = process.env, opts = {}) {
   logLine(
     stateDir,
     "hook.log",
-    `stop conv=${id.convId.slice(0, 8)} pane=${paneId} spawned dispatch reason=${plan.reason}${resumeTag}`,
+    `stop conv=${id.convId.slice(0, 8)} pane=${paneId} backend=${term.backend} spawned dispatch reason=${plan.reason}${resumeTag}`,
   );
   return {};
 }
