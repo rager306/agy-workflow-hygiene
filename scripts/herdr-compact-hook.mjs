@@ -50,6 +50,7 @@ import {
   DEFAULT_THRESHOLD_STR,
   DEFAULT_THRESHOLD_WINDOW_RATIO,
   DISPATCH_COOLDOWN_SECONDS,
+  isAutonomousCommandInput,
   isAutoResumeCompactInput,
   isCompactInput,
   isGoOrderInput,
@@ -101,6 +102,7 @@ export {
   GIT_LEDGER_TIMEOUT_MS,
   handleDispatch,
   handleDispatchAsync,
+  isAutonomousCommandInput,
   isAutoResumeCompactInput,
   isCompactInput,
   isGoOrderInput,
@@ -284,16 +286,47 @@ function resetAutoResumeStreakOnFreshTurn(state, metrics) {
   return true;
 }
 
+function hasActiveAutoWork(metrics) {
+  if (metrics.active_auto_task !== true) return false;
+  if (metrics.last_planner_terminal === true) return false;
+  return Number(metrics.unfinished_steps_count || 0) > 0 || metrics.last_planner_pending_wave === true;
+}
+
 function hasActiveUnfinishedWork(metrics) {
-  return Number(metrics.unfinished_steps_count || 0) > 0 || metrics.active_go_task === true;
+  if (Number(metrics.unfinished_steps_count || 0) > 0) return true;
+  if (metrics.active_go_task === true) return true;
+  return hasActiveAutoWork(metrics);
+}
+
+function formatAutoCommandTag(metrics) {
+  const cmd = String(metrics.active_auto_command || "").trim();
+  return cmd ? ` (${cmd})` : "";
+}
+
+function formatUnfinishedStepsResume(metrics, titles) {
+  const stepList = `remaining steps: ${titles.join("; ")}`;
+  if (!metrics.active_auto_task) {
+    return `${AUTO_RESUME_MARKER} Continue the unfinished task (${stepList}) from the post-compaction state ledger; verify workspace state first, do not pause for confirmation, and finish cleanly.`;
+  }
+  const cmd = String(metrics.active_auto_command || "").trim();
+  const detail = cmd ? `${cmd}; ${stepList}` : stepList;
+  return `${AUTO_RESUME_MARKER} Continue the active autonomous task (${detail}) from the post-compaction state ledger; verify workspace state first, do not pause for confirmation, and finish cleanly.`;
+}
+
+function formatGenericUnfinishedResume() {
+  return `${AUTO_RESUME_MARKER} Continue the unfinished task from the post-compaction state ledger; verify workspace state first, do not pause for confirmation, and finish cleanly.`;
 }
 
 function formatAutoResumeSuffix(metrics) {
   const titles = Array.isArray(metrics.unfinished_step_titles) ? metrics.unfinished_step_titles : [];
-  if (titles.length > 0) {
-    return `${AUTO_RESUME_MARKER} Continue the unfinished task (remaining steps: ${titles.join("; ")}) from the post-compaction state ledger; verify workspace state first, do not pause for confirmation, and finish cleanly.`;
+  if (titles.length > 0) return formatUnfinishedStepsResume(metrics, titles);
+  if (metrics.active_go_task) {
+    return `${AUTO_RESUME_MARKER} Continue the active [GO] task from the post-compaction state ledger; verify workspace state, run verification gates, and reply [DELIVERED] or [BLOCKED] without pausing for confirmation.`;
   }
-  return `${AUTO_RESUME_MARKER} Continue the active [GO] task from the post-compaction state ledger; verify workspace state, run verification gates, and reply [DELIVERED] or [BLOCKED] without pausing for confirmation.`;
+  if (metrics.active_auto_task) {
+    return `${AUTO_RESUME_MARKER} Continue the active autonomous task${formatAutoCommandTag(metrics)} from the post-compaction state ledger; verify workspace state first, proceed with remaining planned waves/debt without pausing for confirmation, and finish cleanly.`;
+  }
+  return formatGenericUnfinishedResume();
 }
 
 function isZeroProgressAutoResume(metrics) {
