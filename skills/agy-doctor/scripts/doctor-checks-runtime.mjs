@@ -8,6 +8,7 @@ export const MCP_SCHEMAS_WARN = 60;
 export const MCP_SCHEMA_BYTES_WARN = 50_000;
 export const MCP_TOOL_NAME_MAX_CHARS = 64;
 export const HUB_DB_BLOAT_BYTES = 50 * 1024 * 1024;
+export const BG_TASK_LOG_BLOAT_BYTES = 50 * 1024 * 1024;
 
 function pushFinding(findings, severity, code, target) {
   return (message) => findings.push({ severity, code, target, message });
@@ -390,11 +391,124 @@ function defaultAdminSettingsPath(ctx) {
   return "/etc/antigravity/admin_settings.json";
 }
 
+function listDirSafe(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function findNewestCliLog(logDir) {
+  const logs = listDirSafe(logDir)
+    .filter((f) => /^cli-.*\.log$/i.test(f))
+    .sort();
+  return logs.length > 0 ? path.join(logDir, logs[logs.length - 1]) : "";
+}
+
 function resolveCliLogPath(ctx) {
   if (ctx.opts.cliLogPath) return ctx.opts.cliLogPath;
+  const newestDated = findNewestCliLog(path.join(ctx.geminiHome, "antigravity-cli", "log"));
+  if (newestDated) return newestDated;
   const primary = path.join(ctx.geminiHome, "antigravity-cli", "cli.log");
-  if (fs.existsSync(primary)) return primary;
-  return path.join(ctx.geminiHome, "antigravity-cli", "logs", "cli.log");
+  return fs.existsSync(primary) ? primary : path.join(ctx.geminiHome, "antigravity-cli", "logs", "cli.log");
+}
+
+function readLogTailSafe(cliLogPath) {
+  const st = statFileSafe(cliLogPath);
+  if (!st?.isFile() || st.size === 0) return "";
+  try {
+    return readTailChunk(cliLogPath, st.size);
+  } catch {
+    return "";
+  }
+}
+
+const OAUTH_DCR_FAIL_RE =
+  /OAuth setup failed for ([a-zA-Z0-9._-]+):[^\r\n]*(?:client ID|dynamic client registration)/gi;
+
+function findOauthDcrFailures(cliLogPath) {
+  const tail = readLogTailSafe(cliLogPath);
+  const servers = new Set();
+  for (const m of tail.matchAll(OAUTH_DCR_FAIL_RE)) servers.add(m[1]);
+  return [...servers].sort();
+}
+
+function recordIfBloatedLog(full, thresholdBytes, hits) {
+  const st = statFileSafe(full);
+  if (st?.isFile() && st.size >= thresholdBytes) {
+    hits.push({ path: full, sizeMiB: Number((st.size / (1024 * 1024)).toFixed(1)) });
+  }
+}
+
+function scanLargeFilesInDir(dir, thresholdBytes, hits, limit = 100) {
+  for (const name of listDirSafe(dir).slice(0, limit)) {
+    if (name.endsWith(".log")) recordIfBloatedLog(path.join(dir, name), thresholdBytes, hits);
+  }
+}
+
+function collectBloatedTaskLogs(ctx) {
+  const hits = [];
+  const cliRoot = path.join(ctx.geminiHome, "antigravity-cli");
+  scanLargeFilesInDir(path.join(cliRoot, "log"), BG_TASK_LOG_BLOAT_BYTES, hits, 80);
+  const brainDir = path.join(cliRoot, "brain");
+  for (const conv of listDirSafe(brainDir).slice(0, 60)) {
+    scanLargeFilesInDir(path.join(brainDir, conv, ".system_generated", "tasks"), BG_TASK_LOG_BLOAT_BYTES, hits, 20);
+  }
+  return hits;
+}
+
+function isFsmonitorConfig(cfgPath) {
+  return /^\s*fsmonitor\s*=\s*true\b/im.test(readUtf8IfExists(cfgPath));
+}
+
+function hasGitFsmonitorEnabled(ctx) {
+  const candidates = [path.join(ctx.homeDir, ".gitconfig")];
+  if (ctx.workspace) candidates.push(path.join(ctx.workspace, ".git", "config"));
+  return candidates.find(isFsmonitorConfig) || "";
+}
+
+function emitOauthDcrFinding(cliLogPath, findings) {
+  const dcrFailed = findOauthDcrFailures(cliLogPath);
+  if (dcrFailed.length === 0) return;
+  pushFinding(
+    findings,
+    "WARN",
+    "cli-mcp-oauth-dcr-failed",
+    cliLogPath,
+  )(
+    `Recent CLI log shows OAuth client-ID/DCR startup failure for MCP server(s): ${dcrFailed.join(", ")} — configure explicit OAuth credentials or remove via \`agy mcp remove <name>\`.`,
+  );
+}
+
+function emitBloatedLogsFinding(ctx, findings) {
+  const bloatedLogs = collectBloatedTaskLogs(ctx);
+  if (bloatedLogs.length === 0) return;
+  const sample = bloatedLogs
+    .slice(0, 3)
+    .map((b) => `${path.basename(b.path)} (${b.sizeMiB} MiB)`)
+    .join(", ");
+  pushFinding(
+    findings,
+    "WARN",
+    "bg-task-log-bloat",
+    bloatedLogs[0].path,
+  )(
+    `Detected ${bloatedLogs.length} oversized Antigravity CLI/task log file(s) (>= 50 MiB): ${sample} — check for runaway background task output writes and prune stale logs.`,
+  );
+}
+
+function emitFsmonitorFinding(ctx, findings) {
+  const fsmonitorCfg = hasGitFsmonitorEnabled(ctx);
+  if (!fsmonitorCfg) return;
+  pushFinding(
+    findings,
+    "INFO",
+    "git-fsmonitor-plugin-install",
+    fsmonitorCfg,
+  )(
+    `Git \`core.fsmonitor = true\` is enabled — note upstream #2973: \`agy plugin install\` can fail if a local clone creates \`.git/fsmonitor--daemon.ipc\`.`,
+  );
 }
 
 function readUtf8IfExists(filePath) {
@@ -473,9 +587,13 @@ export function auditHostSignals(ctx, findings) {
       severity: "WARN",
       code: "cli-oauth-429-noise",
       target: cliLogPath,
-      message: `Detected ${oauth429Count} recent OAuth 429 rate-limit entries in cli.log tail — remove unused OAuth MCP servers (\`agy mcp remove <name>\`, #2608/#2614) to stop background refresh churn.`,
+      message: `Detected ${oauth429Count} recent OAuth 429 rate-limit entries in cli.log tail — remove unused OAuth MCP servers (\`agy mcp remove <name>\`, #1088/#2608/#2614) to stop background refresh churn.`,
     });
   }
+
+  emitOauthDcrFinding(cliLogPath, findings);
+  emitBloatedLogsFinding(ctx, findings);
+  emitFsmonitorFinding(ctx, findings);
 }
 
 function isDecisionAnyEnabled(cfg) {

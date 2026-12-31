@@ -24,6 +24,7 @@ export const OVERLAY_MARKERS = [
   "Allow once",
   "Allow always",
   "Yes, allow",
+  "Approve plan",
 ];
 
 export const EMPTY_PROMPT_PREFIXES = [
@@ -380,6 +381,10 @@ function inspectHcTerminal(ctx, env, spawnFn) {
   if (isHcAntigravityIdle(info)) return true;
   if (!isHcTerminalLive(info)) {
     logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_not_live state=${info.state}`);
+    return false;
+  }
+  if (readHcStatus(info).state === "blocked") {
+    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} hc_blocked`);
     return false;
   }
   if (!waitForHcIdle(ctx, env, spawnFn)) return false;
