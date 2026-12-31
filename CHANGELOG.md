@@ -2,6 +2,14 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.26.0] - 2026-12-31
+
+### Added
+- **Opt-in semantic multi-turn loop judge (`scripts/loop-decision.mjs`, `scripts/post-invocation-guard.mjs`, `scripts/herdr-dispatch.mjs`, `scripts/host-decision-config.mjs`):**
+  - Evaluates suspicious multi-turn windows (`>= 6` distinct planner turns with `>= 4` same-file edit turns without passing verification, `>= 3` error turns, or `>= 6` turns on `<= 2` targets) using a 3-question `gemini-decision-2` batch (`stuck_in_loop`, `loop_kind`, `intervention`) with `404`/`429` cascade to `gemini-decision-1` and fail-open fallback.
+  - Groups calls by distinct planner turn (`step_index`) and excludes `read_file` error strings so single-turn parallel tool batches never false-positive.
+  - Defaults strictly `off` (`loopJudge.enabled: true` in `~/.gemini/config/decision.json` or `AGY_LOOP_JUDGE=shadow|nudge|enforce|on`): `shadow` logs to `state/loop-judge.log`, `nudge`/`on` injects one corrective nudge per window, and `enforce` uses two-phase escalation (nudge first, `terminationBehavior: "terminate"` only `>= 2` turns later without recovery) and strips `[auto-resume]` to plain `/compact` in `herdr-dispatch.mjs` when stuck.
+
 ## [2.25.0] - 2026-12-31
 
 ### Fixed

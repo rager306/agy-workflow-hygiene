@@ -229,5 +229,6 @@ export function loadSharedDecisionConfig(opts = {}) {
     guardrailsGrayZone: pickSubBlock(raw, "guardrailsGrayZone"),
     mailWatcher: pickSubBlock(raw, "mailWatcher"),
     mediaGate: pickSubBlock(raw, "mediaGate"),
+    loopJudge: pickSubBlock(raw, "loopJudge"),
   };
 }
