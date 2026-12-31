@@ -4,8 +4,15 @@
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { loadConvState, logLine, MAX_COMPACT_DELAY_SECONDS, readTranscriptMetrics } from "./herdr-metrics.mjs";
+import {
+  AUTO_RESUME_MARKER,
+  loadConvState,
+  logLine,
+  MAX_COMPACT_DELAY_SECONDS,
+  readTranscriptMetrics,
+} from "./herdr-metrics.mjs";
 import { resolveDataDirs, stripBom } from "./host-compat.mjs";
+import { detectLoopSuspicion, evaluateLoopDecision, resolveLoopJudgeConfig } from "./loop-decision.mjs";
 import { evaluateSeamDecision, resolveSeamThreshold } from "./seam-decision.mjs";
 
 const DISPATCH_SETTLE_MS = 600;
@@ -523,9 +530,111 @@ function logSeamRejection(ctx, seamRes) {
   );
 }
 
+function stripAutoResumeSuffix(commandText) {
+  const idx = String(commandText || "").indexOf(AUTO_RESUME_MARKER);
+  if (idx < 0) return commandText;
+  const trimmed = commandText.slice(0, idx).trim();
+  return trimmed || "/compact";
+}
+
+function readTailBytesFromFile(tpath, maxBytes) {
+  const st = fs.statSync(tpath);
+  if (!st.isFile() || st.size === 0) return null;
+  const readSize = Math.min(st.size, maxBytes);
+  const start = st.size - readSize;
+  const fd = fs.openSync(tpath, "r");
+  const buf = Buffer.alloc(readSize);
+  let read = 0;
+  try {
+    while (read < readSize) {
+      const n = fs.readSync(fd, buf, read, readSize - read, start + read);
+      if (n <= 0) break;
+      read += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { start, text: buf.subarray(0, read).toString("utf8") };
+}
+
+function parseJsonLineOrNull(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTailSliceText(slice) {
+  if (slice.start === 0) return stripBom(slice.text);
+  const nl = slice.text.indexOf("\n");
+  return nl >= 0 ? slice.text.slice(nl + 1) : "";
+}
+
+function readTailEventsForDispatch(tpath, maxBytes = 128 * 1024) {
+  if (!tpath || !fs.existsSync(tpath)) return [];
+  try {
+    const slice = readTailBytesFromFile(tpath, maxBytes);
+    if (!slice) return [];
+    return normalizeTailSliceText(slice).split(/\r?\n/).map(parseJsonLineOrNull).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function shouldStripAutoResume(mode, res) {
+  return mode === "enforce" && res.ok && res.verdict !== "allow";
+}
+
+function logAutoResumeJudge(ctx, mode, stripped, res) {
+  const prob = res.stuckProb ?? "-";
+  const kind = res.loopKind ?? "-";
+  const ms = res.latencyMs ?? 0;
+  logDispatch(
+    ctx,
+    `auto_resume_loop_judge conv=${ctx.convId.slice(0, 8)} mode=${mode} strip=${stripped ? 1 : 0} ` +
+      `verdict=${res.verdict} p=${prob} kind=${kind} ms=${ms}`,
+  );
+}
+
+function loadAutoResumeSuspicion(ctx, env, opts) {
+  if (!ctx.commandText.includes(AUTO_RESUME_MARKER)) return null;
+  const cfg = resolveLoopJudgeConfig(env, opts);
+  if (!cfg.enabled || !cfg.hasApiKey) return null;
+  const suspicion = detectLoopSuspicion(readTailEventsForDispatch(ctx.tpath), { minTurns: 4 });
+  return suspicion ? { cfg, suspicion } : null;
+}
+
+async function maybeGuardAutoResumeLoop(argv, ctx, env, opts) {
+  const check = loadAutoResumeSuspicion(ctx, env, opts);
+  if (!check) return argv;
+  const { cfg, suspicion } = check;
+  const res = await evaluateLoopDecision(suspicion, env, {
+    ...opts,
+    timeoutMs: opts.loopTimeoutMs ?? cfg.timeoutMs,
+    maxTimeoutMs: 5_000,
+  });
+  const stripped = shouldStripAutoResume(cfg.mode, res);
+  logAutoResumeJudge(ctx, cfg.mode, stripped, res);
+  return stripped ? replaceDispatchFlag(argv, "--command", stripAutoResumeSuffix(ctx.commandText)) : argv;
+}
+
+async function guardAutoResumeSafe(argv, ctx, env, opts) {
+  try {
+    return await maybeGuardAutoResumeLoop(argv, ctx, env, opts);
+  } catch (err) {
+    logDispatchError(ctx, err);
+    return argv;
+  }
+}
+
 export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
   const ctx = parseDispatchContext(argv, env);
-  if (ctx.args["seam-check"] !== "1") return handleDispatch(argv, env, opts);
+  const nextArgv = await guardAutoResumeSafe(argv, ctx, env, opts);
+  if (ctx.args["seam-check"] !== "1") return handleDispatch(nextArgv, env, opts);
   try {
     if (!verifyPreSeamState(ctx)) return 0;
 
@@ -546,9 +655,9 @@ export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
       ctx,
       `seam_approved conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
     );
-    const nextArgv = replaceDispatchFlag(argv, "--reason", updatedReason);
-    if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(nextArgv, seamRes);
-    return handleDispatch(nextArgv, env, opts);
+    const seamArgv = replaceDispatchFlag(nextArgv, "--reason", updatedReason);
+    if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(seamArgv, seamRes);
+    return handleDispatch(seamArgv, env, opts);
   } catch (err) {
     logDispatchError(ctx, err);
     return 0;

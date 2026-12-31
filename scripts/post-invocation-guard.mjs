@@ -26,6 +26,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { logLine } from "./herdr-metrics.mjs";
 import {
   EDIT_TOOLS,
   installHookWatchdog,
@@ -43,6 +44,14 @@ import {
   VERIFY_CMD_RE,
   writeFileAtomic,
 } from "./host-compat.mjs";
+import {
+  buildLoopJudgeMessage,
+  DEFAULT_LOOP_COOLDOWN_TURNS,
+  DEFAULT_LOOP_POST_NUDGE_COOLDOWN,
+  detectLoopSuspicion,
+  evaluateLoopDecision,
+  resolveLoopJudgeConfig,
+} from "./loop-decision.mjs";
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
@@ -652,12 +661,109 @@ export function handlePostInvocation(payload, env = process.env) {
   );
 }
 
+function isLoopJudgeCoolingDown(state, suspicion) {
+  if (state.loop_judge_window_step !== suspicion.windowBoundaryStep) return false;
+  if (state.loop_judge_terminated_window === suspicion.windowBoundaryStep) return true;
+  const nudgedHere = state.loop_judge_nudged_window === suspicion.windowBoundaryStep;
+  const minGap = nudgedHere ? DEFAULT_LOOP_POST_NUDGE_COOLDOWN : DEFAULT_LOOP_COOLDOWN_TURNS;
+  return suspicion.turnCount - Number(state.loop_judge_last_turn_count || 0) < minGap;
+}
+
+function logLoopJudgeVerdict(stateDir, convId, res, action) {
+  const trig = Array.isArray(res.reasons) ? res.reasons.join(",") : "";
+  logLine(
+    stateDir,
+    "loop-judge.log",
+    `conv=${convId.slice(0, 8)} mode=${res.mode} action=${action} verdict=${res.verdict} ` +
+      `status=${res.status} p=${res.stuckProb ?? "-"} conf=${res.confidence ?? "-"} ` +
+      `kind=${res.loopKind ?? "-"} intv=${res.intervention ?? "-"} ms=${res.latencyMs ?? 0} trig=${trig}`,
+  );
+}
+
+function resolveEnforceAction(res, state, suspicion) {
+  const nudgedHere = state.loop_judge_nudged_window === suspicion.windowBoundaryStep;
+  if (!nudgedHere) return "nudge";
+  const turnsSinceNudge = suspicion.turnCount - Number(state.loop_judge_nudged_turn_count || 0);
+  const canTerminate = res.verdict === "terminate_candidate" && turnsSinceNudge >= DEFAULT_LOOP_POST_NUDGE_COOLDOWN;
+  return canTerminate ? "terminate" : "allow";
+}
+
+function isJudgeNoop(res) {
+  if (!res.ok) return true;
+  if (res.verdict === "allow") return true;
+  return res.mode === "shadow";
+}
+
+function resolveJudgeAction(res, state, suspicion) {
+  if (isJudgeNoop(res)) return "allow";
+  if (res.mode === "nudge") {
+    return state.loop_judge_nudged_window === suspicion.windowBoundaryStep ? "allow" : "nudge";
+  }
+  return resolveEnforceAction(res, state, suspicion);
+}
+
+function updateLoopJudgeState(state, action, suspicion) {
+  state.loop_judge_window_step = suspicion.windowBoundaryStep;
+  state.loop_judge_last_turn_count = suspicion.turnCount;
+  if (action === "nudge") {
+    state.loop_judge_nudged_window = suspicion.windowBoundaryStep;
+    state.loop_judge_nudged_turn_count = suspicion.turnCount;
+  } else if (action === "terminate") {
+    state.loop_judge_terminated_window = suspicion.windowBoundaryStep;
+  }
+}
+
+function applyLoopJudgeAction(action, res, guardCtx, suspicion) {
+  const { state, stateDir, convId } = guardCtx;
+  updateLoopJudgeState(state, action, suspicion);
+  saveGuardState(stateDir, convId, state);
+  logLoopJudgeVerdict(stateDir, convId, res, action);
+  if (action === "allow") return {};
+  const msg = buildLoopJudgeMessage(res, action, PLUGIN_VERSION);
+  return buildSystemInject(msg, action === "terminate" ? "terminate" : undefined);
+}
+
+async function evaluateSemanticLoopJudge(events, guardCtx, env, opts) {
+  const cfg = resolveLoopJudgeConfig(env, opts);
+  if (!cfg.enabled || !cfg.hasApiKey) return {};
+  const suspicion = detectLoopSuspicion(events, opts);
+  if (!suspicion || isLoopJudgeCoolingDown(guardCtx.state, suspicion)) return {};
+  const res = await evaluateLoopDecision(suspicion, env, opts);
+  const action = resolveJudgeAction(res, guardCtx.state, suspicion);
+  return applyLoopJudgeAction(action, res, guardCtx, suspicion);
+}
+
+function hasGuardOutput(res) {
+  return Boolean(res.injectSteps || res.terminationBehavior);
+}
+
+function resolvePostInvocationTarget(payload) {
+  const convId = String(payload?.conversationId || resolveSharedSessionId(payload) || "").trim();
+  const tpath = String(payload?.transcriptPath || "").trim();
+  return convId && tpath ? { convId, tpath } : null;
+}
+
+export async function handlePostInvocationAsync(payload, env = process.env, opts = {}) {
+  const deterministic = handlePostInvocation(payload, env);
+  if (hasGuardOutput(deterministic)) return deterministic;
+  if (isDisabledEnv(env.AGY_LOOP_GUARD)) return {};
+
+  const target = resolvePostInvocationTarget(payload);
+  if (!target) return {};
+  const events = readTailEvents(target.tpath);
+  if (events.length === 0) return {};
+
+  const { stateDir } = resolveDataDirs(env);
+  const state = loadGuardState(stateDir, target.convId);
+  return evaluateSemanticLoopJudge(events, { state, stateDir, convId: target.convId }, env, opts);
+}
+
 export async function runCli() {
   const stopWatchdog = installHookWatchdog(4_500);
   try {
     const raw = (await readBoundedStdinAsync()).trim();
     const payload = raw ? JSON.parse(raw) : {};
-    const out = handlePostInvocation(payload && typeof payload === "object" ? payload : {}, process.env);
+    const out = await handlePostInvocationAsync(payload && typeof payload === "object" ? payload : {}, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
     return 0;
   } catch {
