@@ -39,6 +39,7 @@ import {
   auditHubDb,
   auditMcpFootprint,
   auditRepowiseIntegration,
+  BG_TASK_LOG_BLOAT_BYTES,
   collectUsageSummary,
   HUB_DB_BLOAT_BYTES,
   MCP_SCHEMA_BYTES_WARN,
@@ -48,6 +49,7 @@ import {
 } from "./doctor-checks-runtime.mjs";
 
 export {
+  BG_TASK_LOG_BLOAT_BYTES,
   HUB_DB_BLOAT_BYTES,
   MCP_SCHEMA_BYTES_WARN,
   MCP_SCHEMAS_WARN,

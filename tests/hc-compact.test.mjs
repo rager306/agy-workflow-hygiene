@@ -217,6 +217,44 @@ test("handleDispatch aborts hc compact on unsent user draft or non-antigravity t
     false,
   );
 
+  // Blocked hc terminal (e.g. Approve plan / permission prompt) aborts immediately without hc wait or hc send
+  const blockedCalls = [];
+  handleDispatch(baseArgv, env, {
+    sleepFn: () => {},
+    spawnFn: (_bin, args) => {
+      blockedCalls.push(args);
+      if (args[0] === "get") return okRun(makeHcGetPayload("blocked", "antigravity"));
+      return okRun("");
+    },
+  });
+  assert.equal(
+    blockedCalls.some((a) => a[0] === "wait" || a[0] === "send"),
+    false,
+  );
+
+  // Approve plan overlay on screen aborts before hc send even if OSC status briefly reported idle
+  const approveScreen = [
+    "Plan ready.",
+    "Approve plan",
+    "──────────────────────────────",
+    "> Type a message",
+    "──────────────────────────────",
+  ].join("\n");
+  const approveCalls = [];
+  handleDispatch(baseArgv, env, {
+    sleepFn: () => {},
+    spawnFn: (_bin, args) => {
+      approveCalls.push(args);
+      if (args[0] === "get") return okRun(makeHcGetPayload("idle"));
+      if (args[0] === "read") return okRun(approveScreen);
+      return okRun("");
+    },
+  });
+  assert.equal(
+    approveCalls.some((a) => a[0] === "send"),
+    false,
+  );
+
   // When HERDR_ENV=1 and HERDR_PANE_ID are set alongside HC_TERMINAL_ID, herdr 0.9.5 path remains intact
   let herdrArgs = null;
   handleStop(

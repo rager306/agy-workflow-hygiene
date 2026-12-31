@@ -2,6 +2,19 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.25.0] - 2026-12-31
+
+### Fixed
+- **Multi-compaction `[auto-resume]` reliability (`scripts/herdr-compact-hook.mjs`, `scripts/herdr-metrics.mjs`):**
+  - Fixed `||` short-circuit in `syncStopMetricsState` so `resetAutoResumeStreakOnFreshTurn` always runs when a fresh non-`/compact` user turn arrives even when the transcript cursor advanced, preventing `auto_resume_streak` from staying stuck at `1`.
+  - Replaced the blind `isAutoResumeCompactInput` ban in `resolveAutoResumeSuffix` with a zero-progress guard (`isAutoResumeCompactInput(last_user_text) && planner_turns_since_checkpoint <= 1`) and raised `DEFAULT_MAX_AUTO_RESUMES` (`1 -> 3`, `MAX_AUTO_RESUMES_CAP` `3 -> 5`) so multi-compaction `[GO]` runs continue cleanly while still halting zero-progress loops.
+  - Preserved `active_go_task` across `CHECKPOINT` in `applyCheckpointMetric` (`METRICS_CURSOR_VERSION: 3`), resetting it only on `[DELIVERED]`/`[BLOCKED]` closure calls, a new non-`[GO]` user turn, or `update_steps` transitioning pending steps from `>0` to `0`.
+- **`hc` `blocked` & `Approve plan` dispatch guard (`scripts/herdr-dispatch.mjs`):** Immediately aborts `hc` compaction when `status.state === "blocked"` (without waiting 15s) and adds `"Approve plan"` to `OVERLAY_MARKERS`.
+- **Hook timeout headroom (`hooks.json`):** Raised `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, and `PostInvocation` hook `timeout` from `5s` to `10s` while keeping internal JS watchdogs at `4.5s` so Node cold-start under CPU load fails open cleanly instead of hitting `provider.go` 5s kills.
+
+### Added
+- **`agy 1.6.4–1.6.7` & App `2.43` diagnostics (`skills/agy-doctor/`, `rules/AGENTS.md`):** Added `bg-task-log-bloat` (`>= 50 MiB` CLI/task log check), `cli-mcp-oauth-dcr-failed` (scans newest `cli-*.log`), and `git-fsmonitor-plugin-install` (`#2973`), and updated `R8` for `#2989` (`gemini-helium-xhigh` cache drop), local subagent depth `5`, plugin hook caching (`#2787`), Workspace Trust / hook review pause, `model.id`/`model.quota_bucket`, and `agy conversations clean --hidden --agent`.
+
 ## [2.24.0] - 2026-12-30
 
 ### Added

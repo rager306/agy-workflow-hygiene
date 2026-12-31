@@ -431,7 +431,7 @@ function checkHookCommandSafety(meta, cmd, findings) {
       severity: "ERROR",
       code: "pretooluse-empty-object-deny",
       target: filePath,
-      message: `${groupName}.PreToolUse fails open with {} without an explicit "decision" (still denies all tools in headless \`agy -p\` [#2427], org hooks, and agy < 1.5.25 even though interactive 1.5.25+/App v2.39 fail open on hook errors).`,
+      message: `${groupName}.PreToolUse fails open with {} without an explicit "decision" (fixed in CLI 1.5.30 / App 2.41.1 [#2427], but keep explicit "allow" for older CLI/org hooks compatibility).`,
     });
   }
   if (UNTRUSTED_FALLBACK_RE.test(cmd)) {

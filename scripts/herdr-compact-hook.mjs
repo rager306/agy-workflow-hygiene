@@ -296,12 +296,19 @@ function formatAutoResumeSuffix(metrics) {
   return `${AUTO_RESUME_MARKER} Continue the active [GO] task from the post-compaction state ledger; verify workspace state, run verification gates, and reply [DELIVERED] or [BLOCKED] without pausing for confirmation.`;
 }
 
-function resolveAutoResumeSuffix(metrics, state, env) {
-  if (!resolveAutoResumeEnabled(env)) return "";
+function isZeroProgressAutoResume(metrics) {
+  if (!isAutoResumeCompactInput(metrics.last_user_text)) return false;
+  return Number(metrics.planner_turns_since_checkpoint || 0) <= 1;
+}
+
+function isAutoResumeCapped(state, env) {
   const maxResumes = resolveMaxAutoResumes(env);
-  if (maxResumes <= 0) return "";
-  if ((Number(state.auto_resume_streak) || 0) >= maxResumes) return "";
-  if (isAutoResumeCompactInput(metrics.last_user_text)) return "";
+  return maxResumes <= 0 || (Number(state.auto_resume_streak) || 0) >= maxResumes;
+}
+
+function resolveAutoResumeSuffix(metrics, state, env) {
+  if (!resolveAutoResumeEnabled(env) || isAutoResumeCapped(state, env)) return "";
+  if (isZeroProgressAutoResume(metrics)) return "";
   return hasActiveUnfinishedWork(metrics) ? formatAutoResumeSuffix(metrics) : "";
 }
 
@@ -475,8 +482,9 @@ function recordStopDispatchState(state, metrics, plan, nowSec) {
 function syncStopMetricsState(stateDir, convId, tpath) {
   const state = loadConvState(stateDir, convId);
   const metrics = readTranscriptMetrics(tpath, state.transcript_cursor ?? null);
-  const dirty = updateTranscriptCursor(state, metrics) || resetAutoResumeStreakOnFreshTurn(state, metrics);
-  if (dirty) saveConvState(stateDir, convId, state);
+  const cursorDirty = updateTranscriptCursor(state, metrics);
+  const streakDirty = resetAutoResumeStreakOnFreshTurn(state, metrics);
+  if (cursorDirty || streakDirty) saveConvState(stateDir, convId, state);
   return { state, metrics };
 }
 

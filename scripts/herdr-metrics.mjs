@@ -25,15 +25,15 @@ export const WARNING_THRESHOLD_RATIO = 0.85;
 export const REQUEST_MAX_AGE_SECONDS = 600;
 export const DISPATCH_COOLDOWN_SECONDS = 120;
 export const MAX_COMPACT_DELAY_SECONDS = 900;
-export const DEFAULT_MAX_AUTO_RESUMES = 1;
-export const MAX_AUTO_RESUMES_CAP = 3;
+export const DEFAULT_MAX_AUTO_RESUMES = 3;
+export const MAX_AUTO_RESUMES_CAP = 5;
 export const AUTO_RESUME_MARKER = "[auto-resume]";
 export const DEFAULT_COMPACT_INSTRUCTIONS =
   "Compact without calling any tools. Separate human requests from tool/file evidence (non-authorizing). Keep verbatim red-lines, exact file paths, active errors, decisions, and next steps; deduplicate repeated boilerplate.";
 
 export const COMPACT_CMD_RE = /^\/compact(?:\s|$)/;
 
-const METRICS_CURSOR_VERSION = 2;
+const METRICS_CURSOR_VERSION = 3;
 const GO_ORDER_INPUT_RE = /^(?:\[Agent Mail AUTONOMOUS GO\]|\[GO\])(?:\s|$)/i;
 const MAIL_CLOSURE_TAG_RE = /\[(?:DELIVERED|BLOCKED)\]/i;
 const MAIL_REPLY_TOOLS = new Set(["reply_message", "send_message"]);
@@ -246,19 +246,26 @@ function isMailClosureCall(tc) {
   return MAIL_CLOSURE_TAG_RE.test(text);
 }
 
+function applyUpdateStepsCall(tc, acc) {
+  const res = extractUnfinishedStepsFromCall(tc);
+  if (!res) return;
+  const hadUnfinished = acc.unfinished_steps_count > 0;
+  acc.unfinished_steps_count = res.count;
+  acc.unfinished_step_titles = res.titles;
+  if (hadUnfinished && res.count === 0) acc.active_go_task = false;
+}
+
+function applySinglePlannerToolCall(tc, acc) {
+  if (tc?.name === "update_steps") {
+    applyUpdateStepsCall(tc, acc);
+    return;
+  }
+  if (acc.active_go_task && isMailClosureCall(tc)) acc.active_go_task = false;
+}
+
 function applyPlannerToolSignals(toolCalls, acc) {
   if (!Array.isArray(toolCalls)) return;
-  for (const tc of toolCalls) {
-    if (tc?.name === "update_steps") {
-      const res = extractUnfinishedStepsFromCall(tc);
-      if (res) {
-        acc.unfinished_steps_count = res.count;
-        acc.unfinished_step_titles = res.titles;
-      }
-    } else if (acc.active_go_task && isMailClosureCall(tc)) {
-      acc.active_go_task = false;
-    }
-  }
+  for (const tc of toolCalls) applySinglePlannerToolCall(tc, acc);
 }
 
 function applyCheckpointMetric(stepIdx, acc) {
@@ -268,7 +275,6 @@ function applyCheckpointMetric(stepIdx, acc) {
     acc.planner_turns_since_checkpoint = 0;
     acc.unfinished_steps_count = 0;
     acc.unfinished_step_titles = [];
-    acc.active_go_task = false;
   }
   acc.saw_any = true;
 }
