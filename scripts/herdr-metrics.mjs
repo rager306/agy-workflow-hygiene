@@ -33,8 +33,14 @@ export const DEFAULT_COMPACT_INSTRUCTIONS =
 
 export const COMPACT_CMD_RE = /^\/compact(?:\s|$)/;
 
-const METRICS_CURSOR_VERSION = 3;
+const METRICS_CURSOR_VERSION = 4;
 const GO_ORDER_INPUT_RE = /^(?:\[Agent Mail AUTONOMOUS GO\]|\[GO\])(?:\s|$)/i;
+const AUTO_CMD_INPUT_RE =
+  /^\/((?:[a-z0-9_-]+:)?(?:lfg|goal)(?=$|[\s,;])|(?:[a-z0-9_-]+:)?repo-next\s+(?:--)?auto(?=$|[\s,;]))/i;
+const AUTO_TERMINAL_RE =
+  /\[(?:DELIVERED|BLOCKED)\]|\b(?:all\s+(?:planned\s+)?waves?\s+(?:are\s+)?(?:complete|completed|done|finished|shipped)|0\s+open\s+P0\/P1|no\s+(?:remaining|open)\s+P0\/P1|max_waves\s+(?:limit\s+)?reached|reached\s+(?:the\s+)?max_waves(?:\s+limit)?|autonomous\s+(?:run|loop)\s+(?:complete|completed|finished|stopped))\b|(?:все\s+(?:запланированные\s+)?волны\s+(?:завершены|выполнены|закрыты)|0\s+открытых\s+P0\/P1|открытого\s+P0\/P1(?:\s+долга)?\s+(?:не\s+осталось|нет)|достигнут\s+лимит\s+волн|автономн(?:ый|ая)\s+(?:цикл|работа)\s+(?:заверш[её]н|остановлен))/i;
+const PENDING_WAVE_RE =
+  /\b(?:next\s+wave|remaining\s+waves?|continue\s+(?:with\s+)?wave|proceed\s+to\s+wave|(?:remaining|open|unclosed)\s+(?:P[01]\b|GAP-\d+)|(?:choose|pick|select)\b[^\r\n]{0,40}\b(?:1\b[^\r\n]{0,24}\b2\b|option|next\s+step))\b|(?:следующ(?:ая|ую|ей)\s+волн|оставш(?:иеся|ихся)\s+волн|перейти\s+к\s+волн|продолж(?:ить|ать)\s+(?:с\s+)?волн|(?:оста[её]тся|остались|открыт(?:ый|ых|ые))\s+(?:P[01]\b|GAP-\d+)|выбер(?:и|ите)\b[^\r\n]{0,40}(?:1\b[^\r\n]{0,24}\b2\b|вариант|следующий\s+шаг))|\bGAP-\d+\b[^\r\n]{0,60}(?:\b(?:pending|remaining|open|next|wave\s*[2-9])|(?:остал(?:ся|ись)|открыт|следующ))/i;
 const MAIL_CLOSURE_TAG_RE = /\[(?:DELIVERED|BLOCKED)\]/i;
 const MAIL_REPLY_TOOLS = new Set(["reply_message", "send_message"]);
 const UNFINISHED_STEP_STATUSES = new Set(["in_progress", "pending"]);
@@ -193,6 +199,25 @@ export function isGoOrderInput(raw) {
   return GO_ORDER_INPUT_RE.test(normalizeUserText(raw));
 }
 
+export function isAutonomousCommandInput(raw) {
+  if (typeof raw !== "string") return false;
+  return AUTO_CMD_INPUT_RE.test(normalizeUserText(raw));
+}
+
+function extractAutonomousCommandLabel(raw) {
+  if (typeof raw !== "string") return "";
+  const match = AUTO_CMD_INPUT_RE.exec(normalizeUserText(raw));
+  return match ? `/${match[1].replace(/\s+/g, " ").trim()}`.slice(0, 64) : "";
+}
+
+function isAutoTerminalText(text) {
+  return AUTO_TERMINAL_RE.test(text);
+}
+
+function isPendingWaveText(text) {
+  return PENDING_WAVE_RE.test(text);
+}
+
 function parseStepsArg(rawSteps) {
   if (Array.isArray(rawSteps)) return rawSteps;
   if (typeof rawSteps !== "string") return null;
@@ -255,12 +280,38 @@ function applyUpdateStepsCall(tc, acc) {
   if (hadUnfinished && res.count === 0) acc.active_go_task = false;
 }
 
+function hasTrackedAutoTask(acc) {
+  return acc.active_go_task || acc.active_auto_task;
+}
+
+function clearTrackedAutoTasks(acc) {
+  acc.active_go_task = false;
+  acc.active_auto_task = false;
+}
+
 function applySinglePlannerToolCall(tc, acc) {
   if (tc?.name === "update_steps") {
     applyUpdateStepsCall(tc, acc);
     return;
   }
-  if (acc.active_go_task && isMailClosureCall(tc)) acc.active_go_task = false;
+  if (hasTrackedAutoTask(acc) && isMailClosureCall(tc)) clearTrackedAutoTasks(acc);
+}
+
+function canCloseAutoTaskOnText(terminal, hasTools, acc) {
+  return terminal && !hasTools && acc.unfinished_steps_count === 0;
+}
+
+function applyPlannerContentSignals(rawContent, hasTools, acc) {
+  const text = typeof rawContent === "string" ? rawContent.trim() : "";
+  if (!text) {
+    acc.last_planner_terminal = false;
+    acc.last_planner_pending_wave = false;
+    return;
+  }
+  const terminal = isAutoTerminalText(text);
+  acc.last_planner_terminal = terminal;
+  acc.last_planner_pending_wave = !terminal && isPendingWaveText(text);
+  if (acc.active_auto_task && canCloseAutoTaskOnText(terminal, hasTools, acc)) acc.active_auto_task = false;
 }
 
 function applyPlannerToolSignals(toolCalls, acc) {
@@ -275,8 +326,20 @@ function applyCheckpointMetric(stepIdx, acc) {
     acc.planner_turns_since_checkpoint = 0;
     acc.unfinished_steps_count = 0;
     acc.unfinished_step_titles = [];
+    acc.last_planner_terminal = false;
+    acc.last_planner_pending_wave = false;
   }
   acc.saw_any = true;
+}
+
+function resetWorkSignalsForFreshInput(content, acc) {
+  acc.unfinished_steps_count = 0;
+  acc.unfinished_step_titles = [];
+  acc.active_go_task = isGoOrderInput(content);
+  acc.active_auto_task = isAutonomousCommandInput(content);
+  acc.active_auto_command = acc.active_auto_task ? extractAutonomousCommandLabel(content) : "";
+  acc.last_planner_terminal = false;
+  acc.last_planner_pending_wave = false;
 }
 
 function applyUserInputMetric(ev, stepIdx, acc) {
@@ -284,11 +347,7 @@ function applyUserInputMetric(ev, stepIdx, acc) {
     const content = String(ev.content ?? "");
     acc.last_user_step = stepIdx;
     acc.last_user_text = content;
-    if (!isCompactInput(content)) {
-      acc.unfinished_steps_count = 0;
-      acc.unfinished_step_titles = [];
-      acc.active_go_task = isGoOrderInput(content);
-    }
+    if (!isCompactInput(content)) resetWorkSignalsForFreshInput(content, acc);
   }
   acc.saw_any = true;
 }
@@ -299,6 +358,8 @@ function applyPlannerMetric(ev, stepIdx, acc) {
     acc.active_tokens = Number(ev.input_tokens || 0) + Number(ev.cache_read_tokens || 0);
     acc.planner_turns_since_checkpoint += 1;
     applyPlannerToolSignals(ev.tool_calls, acc);
+    const hasTools = Array.isArray(ev.tool_calls) && ev.tool_calls.length > 0;
+    applyPlannerContentSignals(ev.response ?? ev.content, hasTools, acc);
   }
   acc.saw_any = true;
 }
@@ -314,12 +375,22 @@ function numberOr(val, fallback) {
   return typeof val === "number" ? val : fallback;
 }
 
+function initAutoTaskFields(seed) {
+  return {
+    active_go_task: Boolean(seed?.active_go_task),
+    active_auto_task: Boolean(seed?.active_auto_task),
+    active_auto_command: typeof seed?.active_auto_command === "string" ? seed.active_auto_command : "",
+    last_planner_pending_wave: Boolean(seed?.last_planner_pending_wave),
+    last_planner_terminal: Boolean(seed?.last_planner_terminal),
+  };
+}
+
 function initWorkSignalFields(seed) {
   const titles = seed?.unfinished_step_titles;
   return {
     unfinished_steps_count: numberOr(seed?.unfinished_steps_count, 0),
     unfinished_step_titles: Array.isArray(titles) ? [...titles] : [],
-    active_go_task: Boolean(seed?.active_go_task),
+    ...initAutoTaskFields(seed),
   };
 }
 
@@ -396,6 +467,10 @@ function emptyMetricsResult() {
     unfinished_steps_count: 0,
     unfinished_step_titles: [],
     active_go_task: false,
+    active_auto_task: false,
+    active_auto_command: "",
+    last_planner_pending_wave: false,
+    last_planner_terminal: false,
     saw_any: false,
     next_cursor_state: null,
   };

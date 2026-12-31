@@ -2,6 +2,14 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.26.1] - 2026-12-31
+
+### Fixed
+- **Autonomous slash-command detection & multi-wave `[auto-resume]` continuity (`scripts/herdr-metrics.mjs`, `scripts/herdr-compact-hook.mjs`):**
+  - Added `isAutonomousCommandInput` alongside `isGoOrderInput` to detect explicit autonomous invocations (`/repo-next auto`, `/<plugin>:repo-next auto`, `/lfg`, `/<plugin>:lfg`, `/goal`, `/<plugin>:goal`), preserving `active_auto_task` and `active_auto_command` across `CHECKPOINT` boundaries (`METRICS_CURSOR_VERSION: 4`).
+  - Added anti-infinite-loop termination guards: clears `active_auto_task` on explicit terminal completion markers (EN/RU), `[DELIVERED]`/`[BLOCKED]` closure replies, or clean completion with `unfinished_steps_count === 0` and no pending-wave/choice-menu markers in the final response, while still preserving `[auto-resume]` through both threshold and `seam-decision` compaction when pending `update_steps` or an unfinished wave remains (respecting `isZeroProgressAutoResume`, `DEFAULT_MAX_AUTO_RESUMES`, and `loop-judge` `enforce`).
+  - Updated `formatAutoResumeSuffix` so autonomous slash commands receive dedicated autonomous continuation wording (never mislabeling `/repo-next auto`, `/lfg`, or `/goal` as `[GO]`).
+
 ## [2.26.0] - 2026-12-31
 
 ### Added
