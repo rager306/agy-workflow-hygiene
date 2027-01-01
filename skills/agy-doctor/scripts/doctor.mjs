@@ -32,6 +32,7 @@ import {
   SKILLS_WARN_ACTIVE,
   SKILLS_WARN_CHARS,
 } from "./doctor-checks-core.mjs";
+import { auditHcTerminalsAndBackend } from "./doctor-checks-hc.mjs";
 import { auditWorkerProcesses, WORKER_RSS_WARN_MIB_DEFAULT, WORKER_UPTIME_INFO_HOURS } from "./doctor-checks-procs.mjs";
 import {
   auditCustomizationBudgetRisk,
@@ -100,6 +101,7 @@ export function runDoctor(opts = {}) {
   auditRepowiseIntegration(ctx, findings);
   auditCompoundEngineering(ctx, findings);
   auditDecisionConfig(ctx, findings);
+  const hcAudit = auditHcTerminalsAndBackend(ctx, findings);
   const workerProcesses = auditWorkerProcesses(ctx, findings);
   const usageSummary = collectUsageSummary(Boolean(opts.withUsage));
 
@@ -127,6 +129,8 @@ export function runDoctor(opts = {}) {
       cachedMcpSchemaBytes: mcp.cachedMcpSchemaBytes,
       mcpAnyOfSchemas: mcp.mcpAnyOfSchemas,
       staleMcpCacheDirs: mcp.staleMcpCacheDirs,
+      terminalBackend: hcAudit.terminalBackend,
+      hcTerminals: hcAudit.hcTerminals,
       workerProcesses,
       usage: usageSummary,
       counts,
@@ -135,34 +139,60 @@ export function runDoctor(opts = {}) {
   };
 }
 
-function formatTextReport(report) {
+function formatHcNote(hc) {
+  return hc?.live > 0 ? ` | hc live: ${hc.live} (labeled: ${hc.labeled}, stale: ${hc.stale}, drift: ${hc.drift})` : "";
+}
+
+function formatTerminalBackendLine(s) {
+  return s.terminalBackend ? `Terminal backend: ${s.terminalBackend}${formatHcNote(s.hcTerminals)}` : "";
+}
+
+function formatRssMiB(rssMiB) {
+  return rssMiB >= 1024 ? `${(rssMiB / 1024).toFixed(2)} GiB` : `${rssMiB} MiB`;
+}
+
+function formatWorkerProcessesLine(wp) {
+  if (!wp || wp.count <= 0) return "";
+  const warnNote = wp.highRssCount > 0 ? ` (${wp.highRssCount} >= ${(wp.warnThresholdMiB / 1024).toFixed(1)} GiB)` : "";
+  return `Workers (agy): ${wp.count} proc(s), max RSS ${formatRssMiB(wp.maxRssMiB)}${warnNote}`;
+}
+
+function formatUsageGroup(g) {
+  return `${g.name}: ${g.buckets.map((b) => `${b.window}=${b.remainingPct ?? "?"}%`).join(", ")}`;
+}
+
+function formatUsageLine(usage) {
+  return Array.isArray(usage) && usage.length > 0
+    ? `Quota (agy usage): ${usage.map(formatUsageGroup).join(" | ")}`
+    : "";
+}
+
+function appendFindingLines(lines, findings) {
+  if (findings.length === 0) {
+    lines.push("Status: OK — no Antigravity configuration or quota footguns detected.");
+    return;
+  }
+  lines.push("", ...findings.map((f) => `[${f.severity}] (${f.code}) ${f.message}`));
+}
+
+function buildSummaryHeaderLines(report) {
   const s = report.summary;
-  const lines = [
+  const extras = [
+    formatTerminalBackendLine(s),
+    formatWorkerProcessesLine(s.workerProcesses),
+    formatUsageLine(s.usage),
+  ].filter(Boolean);
+  return [
     `AGY Environment Doctor (workflow-hygiene@${report.pluginVersion})`,
     `Plugins: ${s.pluginsInstalled} | Custom agents (4x): ${s.customAgentFiles} | Rules: ~${s.estRuleTokens.toLocaleString()}/${s.rulesBudgetTokens.toLocaleString()} tok (${s.alwaysOnRuleFiles} files) | MCP: ${s.enabledMcpServers} servers (${s.cachedMcpToolSchemas} schemas, ${(s.cachedMcpSchemaBytes / 1024).toFixed(1)} KiB)`,
     `Findings: ${s.counts.ERROR} ERROR, ${s.counts.WARN} WARN, ${s.counts.INFO} INFO`,
+    ...extras,
   ];
-  if (s.workerProcesses && s.workerProcesses.count > 0) {
-    const wp = s.workerProcesses;
-    const maxStr = wp.maxRssMiB >= 1024 ? `${(wp.maxRssMiB / 1024).toFixed(2)} GiB` : `${wp.maxRssMiB} MiB`;
-    const warnNote =
-      wp.highRssCount > 0 ? ` (${wp.highRssCount} >= ${(wp.warnThresholdMiB / 1024).toFixed(1)} GiB)` : "";
-    lines.push(`Workers (agy): ${wp.count} proc(s), max RSS ${maxStr}${warnNote}`);
-  }
-  if (Array.isArray(s.usage) && s.usage.length > 0) {
-    const parts = s.usage.map(
-      (g) => `${g.name}: ${g.buckets.map((b) => `${b.window}=${b.remainingPct ?? "?"}%`).join(", ")}`,
-    );
-    lines.push(`Quota (agy usage): ${parts.join(" | ")}`);
-  }
-  if (report.findings.length === 0) {
-    lines.push("Status: OK — no Antigravity configuration or quota footguns detected.");
-  } else {
-    lines.push("");
-    for (const f of report.findings) {
-      lines.push(`[${f.severity}] (${f.code}) ${f.message}`);
-    }
-  }
+}
+
+function formatTextReport(report) {
+  const lines = buildSummaryHeaderLines(report);
+  appendFindingLines(lines, report.findings);
   return `${lines.join("\n")}\n`;
 }
 

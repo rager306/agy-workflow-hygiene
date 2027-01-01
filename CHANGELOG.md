@@ -2,6 +2,22 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.28.0] - 2027-01-01
+
+### Added
+- **`herdr-core` (`hc`) SessionStart self-labeling (`scripts/hc-self-labels.mjs`, `scripts/session-start-snapshot.mjs`):**
+  - Stamps local `hc` terminal labels (`agy.conv`, `agy.ver`, `agy.hooks`, `agy.plugins`) in a single fail-open, bounded (`450 ms`, `shell: false`) `hc label` invocation at root `SessionStart` before snapshot opt-outs or skips, skipping spawned subagents (`isSubagent`, `parentConversationId`, `parent_conversation_id`, and subagent transcripts) and validating `HC_TERMINAL_ID` and `agy.conv`.
+  - Computes OS-independent, mtime-independent 12-hex SHA-256 digests over CRLF-normalized `hooks.json` and enabled `plugin.json` manifests shared with `/agy-doctor`.
+- **Read-only `hc` drift and cross-platform freshness checks in `/agy-doctor` (`skills/agy-doctor/scripts/doctor-checks-hc.mjs`, `doctor.mjs`, `SKILL.md`):**
+  - Compares `agent-mail.json` (`surface: "cli-hc"`) desired `bootResumeMode` and declared metadata against live `hc` terminals (`hc-registry-resume-drift` with conversation IDs redacted, `hc-registry-metadata-drift`), and compares live `agy.ver`, `agy.hooks`, and `agy.plugins` labels against installed disk versions and digests without `/proc` (`hc-session-stale-agy-version`, `hc-session-stale-hooks`, `hc-session-stale-plugins`).
+  - Surfaces `summary.terminalBackend` (`hc`, `herdr`, or `unmanaged`) alongside `terminal-backend-unmanaged` (`INFO`) and `terminal-backend-herdr-deprecated` (`WARN`) while never emitting `agy.conv` values.
+
+### Changed
+- **Stage 1 public `cli-herdr` deprecation funnel (`scripts/herdr-legacy-adapter.mjs`, `scripts/herdr-dispatch.mjs`, `skills/compact-seam/`, `rules/AGENTS.md`):**
+  - Quarantined legacy `herdr 0.9.5` dispatch helpers behind a lazily loaded `scripts/herdr-legacy-adapter.mjs` module that emits one bounded deprecation warning per process (naming pinned `workflow-hygiene` `2.26.x`, `agy-agent-mail` `1.10.x`, and `cli-hc` migration).
+  - `resolveDispatchBackend` now returns `"unmanaged"` when neither `HC_TERMINAL_ID` nor explicit `HERDR_ENV`/`--backend herdr` is active (logging `backend=unmanaged` and never spawning `herdr`).
+  - Updated `rules/AGENTS.md` `R7` and `skills/compact-seam/SKILL.md` to lead with `herdr-core` (`HC_TERMINAL_ID`) while documenting legacy `HERDR_ENV` support until the next major release.
+
 ## [2.27.0] - 2027-01-01
 
 ### Added

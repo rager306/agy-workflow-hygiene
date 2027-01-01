@@ -13,10 +13,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyHcSelfLabels } from "./hc-self-labels.mjs";
 import {
   installHookWatchdog,
   isPluginInstalled,
   isSubagentPayload,
+  isSubagentTranscript,
   isWslUncPath,
   readBoundedStdinAsync,
   readJsonFileSafe,
@@ -311,41 +313,44 @@ export function buildWorkspaceSnapshot(cwd, opts = {}) {
   return { text, badge };
 }
 
-export function handleSessionStart(payload, env = process.env, opts = {}) {
-  const mode = String(env.AGY_WORKFLOW_HYGIENE_SNAPSHOT || "")
-    .trim()
-    .toLowerCase();
-  if (mode === "0" || mode === "off") {
-    return {};
-  }
-  if (isSubagentPayload(payload)) return {};
-
-  // Avoid duplicate Turn-0 workspace tree snapshots when `agy-fast` is installed unless forced
-  if (
-    mode !== "force" &&
-    isPluginInstalled("agy-fast", {
-      env,
-      homeDir: opts.homeDir,
-      workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
-    })
-  ) {
-    return {};
-  }
-
+function collectWorkspaceCandidates(payload) {
   const candidates = [];
   if (Array.isArray(payload?.workspacePaths)) {
     for (const p of payload.workspacePaths) {
       if (typeof p === "string" && p.trim()) candidates.push(p.trim());
     }
   }
-  if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
-    candidates.push(payload.cwd.trim());
-  }
-  let snap = null;
+  if (typeof payload?.cwd === "string" && payload.cwd.trim()) candidates.push(payload.cwd.trim());
+  return candidates;
+}
+
+function shouldSkipWorkspaceSnapshot(payload, env, opts) {
+  const mode = String(env.AGY_WORKFLOW_HYGIENE_SNAPSHOT || "")
+    .trim()
+    .toLowerCase();
+  if (mode === "0" || mode === "off") return true;
+  if (mode === "force") return false;
+  return isPluginInstalled("agy-fast", {
+    env,
+    homeDir: opts.homeDir,
+    workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
+  });
+}
+
+function findFirstWorkspaceSnapshot(candidates, env, homeDir) {
   for (const cand of candidates) {
-    snap = buildWorkspaceSnapshot(cand, { env, homeDir: opts.homeDir });
-    if (snap) break;
+    const snap = buildWorkspaceSnapshot(cand, { env, homeDir });
+    if (snap) return snap;
   }
+  return null;
+}
+
+export function handleSessionStart(payload, env = process.env, opts = {}) {
+  if (isSubagentPayload(payload) || isSubagentTranscript(payload?.transcriptPath)) return {};
+  applyHcSelfLabels(payload, env, opts);
+  if (shouldSkipWorkspaceSnapshot(payload, env, opts)) return {};
+
+  const snap = findFirstWorkspaceSnapshot(collectWorkspaceCandidates(payload), env, opts.homeDir);
   if (!snap) return {};
 
   // Omit `metadata` on systemMessage: agy >= 1.5.25 panics with Go protobuf
