@@ -9,7 +9,7 @@ import { logLine } from "../scripts/herdr-metrics.mjs";
 test("handleDispatch and handleDispatchAsync emit guaranteed worker_error terminal record to dispatch.log on throw", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-wh-wave3-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const env = { PLUGIN_DATA: tmp, HERDR_BIN_PATH: "/nonexistent/herdr" };
+  const env = { PLUGIN_DATA: tmp, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_BIN_PATH: "/nonexistent/herdr" };
 
   const argv = ["--pane", "w1:p1", "--conv", "11111111-2222-3333-4444-555555555555", "--reason", "threshold"];
   const rc1 = handleDispatch(argv, env, {

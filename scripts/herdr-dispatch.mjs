@@ -4,6 +4,7 @@
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import {
   AUTO_RESUME_MARKER,
   loadConvState,
@@ -16,11 +17,27 @@ import { detectLoopSuspicion, evaluateLoopDecision, resolveLoopJudgeConfig } fro
 import { evaluateSeamDecision, resolveSeamThreshold } from "./seam-decision.mjs";
 
 const DISPATCH_SETTLE_MS = 600;
-const DISPATCH_WAIT_TIMEOUT_MS = 15_000;
 const DISPATCH_WAIT_TIMEOUT_SEC = 15;
 const DISPATCH_WAIT_PROC_MS = 20_000;
 const DISPATCH_READ_LINES = 30;
 const IDLE_STATES = new Set(["idle", "done"]);
+
+let legacyAdapterCache = null;
+
+async function loadLegacyAdapterAsync() {
+  if (!legacyAdapterCache) {
+    legacyAdapterCache = await import("./herdr-legacy-adapter.mjs");
+  }
+  return legacyAdapterCache;
+}
+
+function loadLegacyAdapterSync() {
+  if (!legacyAdapterCache) {
+    const req = createRequire(import.meta.url);
+    legacyAdapterCache = req("./herdr-legacy-adapter.mjs");
+  }
+  return legacyAdapterCache;
+}
 
 export const OVERLAY_MARKERS = [
   "esc Close",
@@ -115,11 +132,6 @@ function runBin(bin, args, execOpts) {
   });
 }
 
-function runHerdr(args, timeoutMs = 10_000, env = process.env, spawnFn = null) {
-  const herdrBin = env.HERDR_BIN_PATH || "herdr";
-  return runBin(herdrBin, args, { timeoutMs, env, spawnFn });
-}
-
 function runHc(args, timeoutMs = 10_000, env = process.env, spawnFn = null) {
   const primary = env.HC_BIN_PATH || "herdr-core";
   const res = runBin(primary, args, { timeoutMs, env, spawnFn });
@@ -194,13 +206,13 @@ function hasHerdrPaneEnv(env) {
   return env.HERDR_ENV === "1" && Boolean(String(env.HERDR_PANE_ID || "").trim());
 }
 
-function resolveDispatchBackend(args, env) {
+export function resolveDispatchBackend(args = {}, env = process.env) {
   const explicit = String(args.backend || "")
     .trim()
     .toLowerCase();
   if (explicit === "hc" || explicit === "herdr") return explicit;
   if (hasHerdrPaneEnv(env)) return "herdr";
-  return String(env.HC_TERMINAL_ID || "").trim() ? "hc" : "herdr";
+  return String(env.HC_TERMINAL_ID || "").trim() ? "hc" : "unmanaged";
 }
 
 function parseDispatchContext(argv, env) {
@@ -267,62 +279,6 @@ function waitDuringCompactDelay(ctx, sleep) {
       );
       return false;
     }
-  }
-  return true;
-}
-
-function waitForHerdrIdle(ctx, env, spawnFn) {
-  const waitRes = runHerdr(
-    ["agent", "wait", ctx.paneId, "--until", "idle", "--until", "done", "--timeout", String(DISPATCH_WAIT_TIMEOUT_MS)],
-    DISPATCH_WAIT_PROC_MS,
-    env,
-    spawnFn,
-  );
-  if (waitRes.status === 0) return true;
-  logDispatch(
-    ctx,
-    `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} reason=${ctx.reason} wait_failed rc=${waitRes.status}`,
-  );
-  return false;
-}
-
-function fetchHerdrAgentInfo(ctx, env, spawnFn) {
-  const getRes = runHerdr(["agent", "get", ctx.paneId], 5_000, env, spawnFn);
-  if (getRes.status !== 0) {
-    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} agent_get_failed`);
-    return null;
-  }
-  try {
-    return JSON.parse(stripBom(getRes.stdout || "{}"))?.result?.agent || {};
-  } catch {
-    logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} invalid_agent_json`);
-    return null;
-  }
-}
-
-function isMismatchedSession(sessId, convId) {
-  return typeof sessId === "string" && Boolean(sessId) && sessId !== convId;
-}
-
-function inspectHerdrAgent(ctx, env, spawnFn) {
-  if (!waitForHerdrIdle(ctx, env, spawnFn)) return false;
-  const agent = fetchHerdrAgentInfo(ctx, env, spawnFn);
-  if (!agent) return false;
-
-  if (agent.agent !== "agy" || !IDLE_STATES.has(agent.agent_status)) {
-    logDispatch(
-      ctx,
-      `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} agent=${agent.agent} status=${agent.agent_status}`,
-    );
-    return false;
-  }
-  const sessId = agent?.agent_session?.session_id;
-  if (isMismatchedSession(sessId, ctx.convId)) {
-    logDispatch(
-      ctx,
-      `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} session_mismatch pane_sess=${sessId.slice(0, 8)}`,
-    );
-    return false;
   }
   return true;
 }
@@ -401,20 +357,15 @@ function inspectHcTerminal(ctx, env, spawnFn) {
   return false;
 }
 
-function readTerminalScreen(ctx, env, spawnFn) {
+function readTerminalScreen(ctx, env, spawnFn, legacyAdapter) {
   if (ctx.backend === "hc") {
     return runHc(["read", "--lines", String(DISPATCH_READ_LINES), ctx.paneId], 5_000, env, spawnFn);
   }
-  return runHerdr(
-    ["agent", "read", ctx.paneId, "--source", "visible", "--lines", String(DISPATCH_READ_LINES)],
-    5_000,
-    env,
-    spawnFn,
-  );
+  return legacyAdapter.readHerdrScreen(ctx, env, spawnFn);
 }
 
-function verifyPromptReady(ctx, env, spawnFn) {
-  const readRes = readTerminalScreen(ctx, env, spawnFn);
+function verifyPromptReady(ctx, env, spawnFn, legacyAdapter) {
+  const readRes = readTerminalScreen(ctx, env, spawnFn, legacyAdapter);
   if (readRes.status !== 0) {
     logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} ${ctx.backend}_read_failed`);
     return null;
@@ -460,34 +411,53 @@ function logDispatchError(ctx, err) {
   );
 }
 
-function sendCompactCommand(ctx, env, spawnFn) {
+function sendCompactCommand(ctx, env, spawnFn, legacyAdapter) {
   if (ctx.backend === "hc") {
     return runHc(["send", ctx.paneId, ctx.commandText], 10_000, env, spawnFn);
   }
-  return runHerdr(["agent", "prompt", ctx.paneId, ctx.commandText], 10_000, env, spawnFn);
+  return legacyAdapter.sendHerdrPrompt(ctx, env, spawnFn);
 }
 
-function inspectTargetTerminal(ctx, env, spawnFn) {
-  return ctx.backend === "hc" ? inspectHcTerminal(ctx, env, spawnFn) : inspectHerdrAgent(ctx, env, spawnFn);
+function inspectTargetTerminal(ctx, env, spawnFn, legacyAdapter) {
+  return ctx.backend === "hc"
+    ? inspectHcTerminal(ctx, env, spawnFn)
+    : legacyAdapter.inspectHerdrAgent(ctx, env, spawnFn);
 }
 
-function executeDispatchSteps(ctx, env, opts) {
-  const sleep = typeof opts.sleepFn === "function" ? opts.sleepFn : sleepMs;
-  const spawnFn = typeof opts.spawnFn === "function" ? opts.spawnFn : null;
+function maybeWarnLegacyDispatch(ctx, opts) {
+  if (ctx.backend !== "herdr") return null;
+  const legacyAdapter = loadLegacyAdapterSync();
+  legacyAdapter.emitHerdrDeprecationWarning({ stateDir: ctx.stateDir, stderr: opts.stderr });
+  return legacyAdapter;
+}
 
-  if (ctx.delaySec > 0 && !waitDuringCompactDelay(ctx, sleep)) return 0;
-  sleep(DISPATCH_SETTLE_MS);
-  if (!inspectTargetTerminal(ctx, env, spawnFn)) return 0;
-  const promptDetail = verifyPromptReady(ctx, env, spawnFn);
-  if (promptDetail === null) return 0;
-  if (!verifyTranscriptStable(ctx)) return 0;
+function logUnmanagedAbort(ctx) {
+  logDispatch(ctx, `abort conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} backend=unmanaged reason=${ctx.reason}`);
+}
 
-  const promptRes = sendCompactCommand(ctx, env, spawnFn);
+function runVerifiedCompactSend(ctx, env, spawnFn, legacyAdapter) {
+  if (!inspectTargetTerminal(ctx, env, spawnFn, legacyAdapter)) return;
+  const promptDetail = verifyPromptReady(ctx, env, spawnFn, legacyAdapter);
+  if (promptDetail === null || !verifyTranscriptStable(ctx)) return;
+  const promptRes = sendCompactCommand(ctx, env, spawnFn, legacyAdapter);
   if (promptRes.status === 0) clearFileSafe(ctx.requestFile);
   logDispatch(
     ctx,
     `sent conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} backend=${ctx.backend} reason=${ctx.reason} prompt_check=${promptDetail} rc=${promptRes.status} cmd=${JSON.stringify(ctx.commandText.slice(0, 60))}`,
   );
+}
+
+function executeDispatchSteps(ctx, env, opts) {
+  if (ctx.backend === "unmanaged") {
+    logUnmanagedAbort(ctx);
+    return 0;
+  }
+  const legacyAdapter = maybeWarnLegacyDispatch(ctx, opts);
+  const sleep = typeof opts.sleepFn === "function" ? opts.sleepFn : sleepMs;
+  const spawnFn = typeof opts.spawnFn === "function" ? opts.spawnFn : null;
+  if (ctx.delaySec > 0 && !waitDuringCompactDelay(ctx, sleep)) return 0;
+  sleep(DISPATCH_SETTLE_MS);
+  runVerifiedCompactSend(ctx, env, spawnFn, legacyAdapter);
   return 0;
 }
 
@@ -631,33 +601,40 @@ async function guardAutoResumeSafe(argv, ctx, env, opts) {
   }
 }
 
+async function executeSeamCheckedDispatch(ctx, nextArgv, env, opts) {
+  if (!verifyPreSeamState(ctx)) return 0;
+  const seamRes = await evaluateSeamDecision(ctx.tpath, env, {
+    fetchFn: opts.fetchFn,
+    baseUrl: opts.baseUrl,
+    timeoutMs: opts.seamTimeoutMs,
+    threshold: resolveSeamThreshold(env),
+  });
+  if (!seamRes.ok || !seamRes.approved) {
+    logSeamRejection(ctx, seamRes);
+    return 0;
+  }
+  const phaseTag = seamRes.activePhase ? `,phase=${seamRes.activePhase}` : "";
+  const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold}${phaseTag},ms=${seamRes.latencyMs})`;
+  logDispatch(
+    ctx,
+    `seam_approved conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
+  );
+  const seamArgv = replaceDispatchFlag(nextArgv, "--reason", updatedReason);
+  if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(seamArgv, seamRes);
+  return handleDispatch(seamArgv, env, opts);
+}
+
 export async function handleDispatchAsync(argv, env = process.env, opts = {}) {
   const ctx = parseDispatchContext(argv, env);
+  if (ctx.backend === "unmanaged") {
+    logUnmanagedAbort(ctx);
+    return 0;
+  }
+  if (ctx.backend === "herdr") await loadLegacyAdapterAsync();
   const nextArgv = await guardAutoResumeSafe(argv, ctx, env, opts);
   if (ctx.args["seam-check"] !== "1") return handleDispatch(nextArgv, env, opts);
   try {
-    if (!verifyPreSeamState(ctx)) return 0;
-
-    const seamRes = await evaluateSeamDecision(ctx.tpath, env, {
-      fetchFn: opts.fetchFn,
-      baseUrl: opts.baseUrl,
-      timeoutMs: opts.seamTimeoutMs,
-      threshold: resolveSeamThreshold(env),
-    });
-    if (!seamRes.ok || !seamRes.approved) {
-      logSeamRejection(ctx, seamRes);
-      return 0;
-    }
-
-    const phaseTag = seamRes.activePhase ? `,phase=${seamRes.activePhase}` : "";
-    const updatedReason = `seam-decision(p=${seamRes.prob},>=${seamRes.threshold}${phaseTag},ms=${seamRes.latencyMs})`;
-    logDispatch(
-      ctx,
-      `seam_approved conv=${ctx.convId.slice(0, 8)} pane=${ctx.paneId} p=${seamRes.prob} thresh=${seamRes.threshold}${phaseTag} ms=${seamRes.latencyMs}`,
-    );
-    const seamArgv = replaceDispatchFlag(nextArgv, "--reason", updatedReason);
-    if (typeof opts.onApprovedDispatch === "function") return opts.onApprovedDispatch(seamArgv, seamRes);
-    return handleDispatch(seamArgv, env, opts);
+    return await executeSeamCheckedDispatch(ctx, nextArgv, env, opts);
   } catch (err) {
     logDispatchError(ctx, err);
     return 0;

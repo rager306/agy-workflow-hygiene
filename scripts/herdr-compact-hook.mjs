@@ -25,6 +25,7 @@ import {
   handleDispatchAsync,
   isPromptReadyAndEmpty,
   OVERLAY_MARKERS,
+  resolveDispatchBackend,
 } from "./herdr-dispatch.mjs";
 import {
   buildPostCompactionLedgerMessage,
@@ -125,6 +126,7 @@ export {
   resolveAutoResumeEnabled,
   resolveCompactDelaySec,
   resolveCompactInstructions,
+  resolveDispatchBackend,
   resolveHardCeiling,
   resolveMaxAutoResumes,
   resolveMidTurnLimit,

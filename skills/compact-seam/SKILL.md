@@ -2,19 +2,20 @@
 name: compact-seam
 description: >-
   Schedule a clean, deferred native `/compact` (or `/compact <next step>`) at the
-  end of the current Antigravity turn inside a Herdr-managed pane. Use at clean
+  end of the current Antigravity turn inside a `herdr-core` (`hc`) managed terminal
+  (legacy `herdr` panes remain supported until the next major release). Use at clean
   milestone seams (e.g., right after merging a PR wave or finishing an independent
   phase) when context is high.
-compatibility: Requires Node.js >= 20 and a Herdr (HERDR_ENV=1 + HERDR_PANE_ID) or herdr-core (HC_TERMINAL_ID) Antigravity CLI terminal.
+compatibility: Requires Node.js >= 20 and a herdr-core (HC_TERMINAL_ID) or legacy Herdr (HERDR_ENV=1 + HERDR_PANE_ID) Antigravity CLI terminal.
 ---
 
-# Compact Seam (Herdr Self-Compact)
+# Compact Seam (`herdr-core` Self-Compact)
 
 Schedule a clean turn-boundary `/compact` so the `Stop` hook dispatches compaction automatically once `fullyIdle=true`.
 
 ## Procedure
 
-1. Check that the current task is at a clean milestone seam (no half-finished edits or pending background subagents) and that `HERDR_ENV=1` is active.
+1. Check that the current task is at a clean milestone seam (no half-finished edits or pending background subagents) and that `HC_TERMINAL_ID` is active (legacy `HERDR_ENV=1` + `HERDR_PANE_ID` remains supported with a deprecation warning until the next major release).
 2. Run the bundled script relative to this skill directory:
 
    ```bash
@@ -46,4 +47,4 @@ Optional env tuning for automatic threshold compaction in Herdr:
 - `AGY_HERDR_COMPACT_INSTRUCTIONS=on` (or custom single-line text): append compact hygiene rules to automatic threshold `/compact` dispatches.
 - `AGY_HERDR_COMPACT_DELAY_SEC=240`: cache-aware idle delay before automatic threshold compaction (cancels automatically if a new user turn arrives; bypassed immediately once context reaches `AGY_HERDR_HARD_CEILING`, default `650K`).
 
-Outside Herdr (Windows IDE, Desktop App, or plain CLI), skip the script and suggest `/compact` directly to the user.
+Outside `herdr-core` / legacy Herdr (Windows IDE, Desktop App, or plain CLI), skip the script and suggest `/compact` directly to the user.

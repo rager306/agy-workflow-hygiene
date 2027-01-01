@@ -129,7 +129,7 @@ export function writeFileAtomic(filePath, content) {
 export function isSubagentPayload(payload) {
   if (!payload || typeof payload !== "object") return false;
   if (payload.isSubagent === true) return true;
-  return isNonEmptyString(payload.parentConversationId);
+  return isNonEmptyString(payload.parentConversationId) || isNonEmptyString(payload.parent_conversation_id);
 }
 
 /**
