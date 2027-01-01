@@ -2,6 +2,15 @@
 
 All notable changes to `agy-workflow-hygiene` are documented in this file.
 
+## [2.27.0] - 2027-01-01
+
+### Added
+- **Compound Engineering `3.43.0` & plugin manifest-path checks in `/agy-doctor` (`skills/agy-doctor/scripts/doctor-checks-ce.mjs`, `doctor-checks-core.mjs`, `doctor.mjs`):**
+  - Added `ce-retired-skill-ref` (`WARN`) to detect references to retired CE 3.43 skills (`ce-commit`, `ce-worktree`, `ce-compound-refresh`, `ce-promote`, `ce-test-xcode`) in workspace and global instruction files (`AGENTS.md`, `CLAUDE.md`, `.agents/rules/*.md`, `~/.gemini/config/rules/*.md`) without false-positiving on `/ce-commit-push-pr` or `/ce-compound refresh`, mapping each to its replacement.
+  - Added `ce-retired-config-keys` (`WARN`) covering all 17 retired CE 3.43 keys (`packs`, `work_engine_*`, `work_delegate*`, `ce_promote_spiral_optout`, `plan_use_fable`, `brainstorm_use_fable`, `fable_nudge`, `pr_branding`) when active (uncommented) in `.compound-engineering/config.yaml` or `config.local.yaml`.
+  - Added `plugin-manifest-missing-path` (`WARN`) to verify relative component paths declared in installed `plugin.json` manifests (`logo`, `hooks`, `mcpServers`, `skills`, `agents`, `commands`) resolve inside the plugin root and exist on disk while ignoring inline hook objects and URLs.
+- **CE `3.43.0` cross-model & subagent tier alignment (`rules/AGENTS.md` `R8`):** Aligned Antigravity review subagent tiers (`inherit`/`flash`/`flash_lite`) and CE 3.43 Antigravity `acpx` peer defaults (`gemini-4-neon` / `gemini-helium` at `high`, base model IDs without effort suffixes `#2280`).
+
 ## [2.26.1] - 2026-12-31
 
 ### Fixed

@@ -19,6 +19,7 @@ import {
   resolveGeminiConfigDir,
   resolveGeminiHome,
 } from "../../../scripts/host-compat.mjs";
+import { auditCompoundEngineering } from "./doctor-checks-ce.mjs";
 import {
   auditAlwaysOnRules,
   auditCustomAgents,
@@ -97,6 +98,7 @@ export function runDoctor(opts = {}) {
   auditHubDb(ctx, findings);
   auditHostSignals(ctx, findings);
   auditRepowiseIntegration(ctx, findings);
+  auditCompoundEngineering(ctx, findings);
   auditDecisionConfig(ctx, findings);
   const workerProcesses = auditWorkerProcesses(ctx, findings);
   const usageSummary = collectUsageSummary(Boolean(opts.withUsage));

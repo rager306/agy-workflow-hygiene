@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readDisabledPluginNames, readJsonFileSafe, stripBom } from "../../../scripts/host-compat.mjs";
+import { auditPluginManifestPaths } from "./doctor-checks-ce.mjs";
 
 export const RULES_BUDGET_TOKENS = 20_000;
 export const RULES_WARN_TOKENS = 15_000;
@@ -127,6 +128,7 @@ function collectPluginRoots(ctx) {
 }
 
 function auditSinglePlugin(pl, platform, findings) {
+  auditPluginManifestPaths(pl, findings);
   if (platform === "win32" && pl.isSymbolicLink) {
     findings.push({
       severity: "WARN",
