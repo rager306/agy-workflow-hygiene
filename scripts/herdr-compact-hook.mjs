@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyHcSelfLabels, validateHcTerminalId } from "./hc-self-labels.mjs";
 import {
   EMPTY_PROMPT_PREFIXES,
   handleDispatch,
@@ -76,6 +77,7 @@ import {
   WARNING_THRESHOLD_RATIO,
 } from "./herdr-metrics.mjs";
 import {
+  classifyTranscriptOwnership,
   installHookWatchdog,
   isSubagentPayload,
   isSubagentTranscript,
@@ -228,8 +230,32 @@ function resolveHookIdentity(payload) {
   return { convId, tpath };
 }
 
-export function handlePreInvocation(payload, env = process.env) {
-  if (isSubagentPayload(payload)) return {};
+function maybeStampRootHcSelfLabels({ payload, id, state, env, opts }) {
+  const terminalId = validateHcTerminalId(env?.HC_TERMINAL_ID);
+  if (!terminalId || classifyTranscriptOwnership(id.tpath) !== "root") return false;
+  if (state.hc_labeled_conv_id === id.convId && state.hc_labeled_terminal_id === terminalId) return false;
+  const res = applyHcSelfLabels(payload, env, opts);
+  if (!res.applied) return false;
+  state.hc_labeled_conv_id = id.convId;
+  state.hc_labeled_terminal_id = terminalId;
+  return true;
+}
+
+function markPreInvocationSeen(state, metrics) {
+  if (state.pre_invocation_seen || !metrics.saw_any) return false;
+  state.pre_invocation_seen = true;
+  return true;
+}
+
+function syncPreInvocationState({ payload, id, state, metrics, env, opts }) {
+  let dirty = updateTranscriptCursor(state, metrics);
+  if (maybeStampRootHcSelfLabels({ payload, id, state, env, opts })) dirty = true;
+  if (markPreInvocationSeen(state, metrics)) dirty = true;
+  return dirty;
+}
+
+export function handlePreInvocation(payload, env = process.env, opts = {}) {
+  if (isSubagentPayload(payload, env)) return {};
   const id = resolveHookIdentity(payload);
   if (!id) return {};
 
@@ -239,12 +265,7 @@ export function handlePreInvocation(payload, env = process.env) {
   const hasPriorTracking = state.pre_invocation_seen === true || state.last_recovered_checkpoint_step != null;
   const metrics = readTranscriptMetrics(id.tpath, state.transcript_cursor ?? null);
   const injectSteps = [];
-  let stateDirty = updateTranscriptCursor(state, metrics);
-
-  if (!state.pre_invocation_seen && metrics.saw_any) {
-    state.pre_invocation_seen = true;
-    stateDirty = true;
-  }
+  let stateDirty = syncPreInvocationState({ payload, id, state, metrics, env, opts });
 
   const ckptRes = maybeInjectCheckpointLedger({
     payload,

@@ -1,9 +1,11 @@
 export { loadSharedDecisionConfig, readEnvVarFromFile } from "./host-decision-config.mjs";
 export {
+  classifyTranscriptOwnership,
   detectSurface,
   discoverBrainDirs,
   discoverBuiltinSkillDirs,
   EDIT_TOOLS,
+  findTranscriptPathForConv,
   isPluginInstalled,
   isSubagentTranscript,
   parseTranscriptToolArgs,

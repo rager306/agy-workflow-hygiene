@@ -302,6 +302,44 @@ function isSubagentSystemEvent(ev) {
   return String(ev.content ?? "").includes("not actually sent by the user");
 }
 
+function isRootUserInputEvent(ev) {
+  return ev?.type === "USER_INPUT" || ev?.source === "USER_EXPLICIT";
+}
+
+function classifyFirstTranscriptLine(firstLine) {
+  if (!firstLine) return "missing";
+  try {
+    const ev = JSON.parse(firstLine);
+    if (isSubagentSystemEvent(ev)) return "subagent";
+    if (isRootUserInputEvent(ev)) return "root";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * Classify transcript ownership from line 0 (`"root"`, `"subagent"`, `"missing"`, or `"unknown"`).
+ * Root Antigravity sessions write `USER_INPUT` / `USER_EXPLICIT` on line 0 before `SessionStart`;
+ * spawned subagent sessions either have no transcript yet at `SessionStart` (`"missing"`) or start
+ * with `SYSTEM`/`SYSTEM_SDK` `SYSTEM_MESSAGE` (`"subagent"`).
+ * @param {string} transcriptPath
+ * @returns {"root" | "subagent" | "missing" | "unknown"}
+ */
+export function classifyTranscriptOwnership(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== "string") return "missing";
+  try {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      return classifyFirstTranscriptLine(readFirstLineBounded(fd));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return err?.code === "ENOENT" ? "missing" : "unknown";
+  }
+}
+
 /**
  * Detect whether a transcript.jsonl belongs to a spawned subagent conversation.
  * Strips UTF-8 BOM and reads incrementally up to 256 KiB if line 0 exceeds 64 KiB.
@@ -309,18 +347,43 @@ function isSubagentSystemEvent(ev) {
  * @returns {boolean}
  */
 export function isSubagentTranscript(transcriptPath) {
-  if (!transcriptPath) return false;
-  try {
-    const fd = fs.openSync(transcriptPath, "r");
+  return classifyTranscriptOwnership(transcriptPath) === "subagent";
+}
+
+function isSafeConvLookupId(convId) {
+  const s = String(convId ?? "").trim();
+  if (!s || /^\.{1,2}$/.test(s)) return false;
+  return !/[/\\]/.test(s) && !s.includes("..");
+}
+
+function findTranscriptInBrainLogs(brainDir, convId) {
+  const logsDir = path.join(brainDir, convId, ".system_generated", "logs");
+  for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    const candidate = path.join(logsDir, fileName);
     try {
-      const firstLine = readFirstLineBounded(fd);
-      return firstLine ? isSubagentSystemEvent(JSON.parse(firstLine)) : false;
-    } finally {
-      fs.closeSync(fd);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // ignore unreadable probe
     }
-  } catch {
-    return false;
   }
+  return "";
+}
+
+/**
+ * Locate an existing `transcript_full.jsonl` / `transcript.jsonl` for a conversation ID
+ * across discovered Antigravity brain directories.
+ * @param {string} convId
+ * @param {{ brainDir?: string | null, env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {string}
+ */
+export function findTranscriptPathForConv(convId, opts = {}) {
+  if (!isSafeConvLookupId(convId)) return "";
+  const cleanId = String(convId).trim();
+  for (const entry of discoverBrainDirs(opts)) {
+    const found = findTranscriptInBrainLogs(entry.dir, cleanId);
+    if (found) return found;
+  }
+  return "";
 }
 
 function normalizeSurfaceFilter(rawSurface) {

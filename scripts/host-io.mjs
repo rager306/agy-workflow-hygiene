@@ -121,15 +121,52 @@ export function writeFileAtomic(filePath, content) {
   }
 }
 
+function isTruthySubagentFlag(raw) {
+  if (raw === true) return true;
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  return s === "1" || s === "true";
+}
+
+function hasMismatchedRootId(convId, rootId) {
+  return isNonEmptyString(convId) && isNonEmptyString(rootId) && convId.trim() !== rootId.trim();
+}
+
+function isSubagentEnv(env, convId) {
+  if (!env || typeof env !== "object") return false;
+  if (isTruthySubagentFlag(env.ANTIGRAVITY_IS_SUBAGENT)) return true;
+  if (isNonEmptyString(env.ANTIGRAVITY_PARENT_CONVERSATION_ID)) return true;
+  return hasMismatchedRootId(convId, env.ANTIGRAVITY_ROOT_CONVERSATION_ID);
+}
+
+function hasExplicitSubagentFlag(payload) {
+  return payload?.isSubagent === true || payload?.is_subagent === true || payload?.subagent === true;
+}
+
+function hasParentConversationId(payload) {
+  return isNonEmptyString(payload?.parentConversationId) || isNonEmptyString(payload?.parent_conversation_id);
+}
+
+function extractPayloadConvId(payload) {
+  return payload?.conversationId ?? payload?.conversation_id ?? "";
+}
+
+function extractPayloadRootId(payload) {
+  return payload?.rootConversationId ?? payload?.root_conversation_id ?? "";
+}
+
 /**
- * Detect whether a hook stdin payload originates from a spawned subagent.
+ * Detect whether a hook stdin payload (and optional env) originates from a spawned subagent.
  * @param {any} payload
+ * @param {NodeJS.ProcessEnv | null} [env]
  * @returns {boolean}
  */
-export function isSubagentPayload(payload) {
-  if (!payload || typeof payload !== "object") return false;
-  if (payload.isSubagent === true) return true;
-  return isNonEmptyString(payload.parentConversationId) || isNonEmptyString(payload.parent_conversation_id);
+export function isSubagentPayload(payload, env = null) {
+  if (hasExplicitSubagentFlag(payload) || hasParentConversationId(payload)) return true;
+  const convId = extractPayloadConvId(payload);
+  if (hasMismatchedRootId(convId, extractPayloadRootId(payload))) return true;
+  return isSubagentEnv(env, convId);
 }
 
 /**
