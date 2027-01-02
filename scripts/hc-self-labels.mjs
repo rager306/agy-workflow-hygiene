@@ -14,8 +14,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  classifyTranscriptOwnership,
+  findTranscriptPathForConv,
   isSubagentPayload,
-  isSubagentTranscript,
   readDisabledPluginNames,
   readJsonFileSafe,
   resolveConversationId,
@@ -263,6 +264,12 @@ function extractRawConversationId(payload, env) {
   return resolveConversationId(env);
 }
 
+function resolveLabelTranscriptPath(payload, convId, env, homeDir) {
+  const fromPayload = String(payload?.transcriptPath ?? payload?.transcript_path ?? "").trim();
+  if (fromPayload) return fromPayload;
+  return convId ? findTranscriptPathForConv(convId, { env, homeDir }) : "";
+}
+
 /**
  * Build the `K=V` label pairs to apply on the current `hc` terminal.
  * @param {any} payload
@@ -272,8 +279,10 @@ function extractRawConversationId(payload, env) {
  */
 export function buildSelfLabelPairs(payload, env = process.env, opts = {}) {
   const pairs = [];
-  const convId = validateSafeConversationId(extractRawConversationId(payload, env));
-  if (convId) pairs.push(`agy.conv=${convId}`);
+  if (opts.includeConv !== false) {
+    const convId = validateSafeConversationId(extractRawConversationId(payload, env));
+    if (convId) pairs.push(`agy.conv=${convId}`);
+  }
 
   const agyVer = resolveSessionAgyVersion({
     env,
@@ -306,34 +315,47 @@ function spawnHcLabel(terminalId, pairs, env, opts) {
   return res;
 }
 
+function resolveConvLabelOwnership(payload, env, opts) {
+  const convId = validateSafeConversationId(extractRawConversationId(payload, env));
+  const tpath = resolveLabelTranscriptPath(payload, convId, env, opts.homeDir);
+  return { convId, ownership: classifyTranscriptOwnership(tpath) };
+}
+
+function applyPreparedHcLabels({ terminalId, pairs, env, opts, convSkippedReason }) {
+  try {
+    const res = spawnHcLabel(terminalId, pairs, env, opts);
+    const out = { applied: res?.status === 0, terminalId, labels: pairs, status: res?.status ?? null };
+    if (convSkippedReason) out.convSkippedReason = convSkippedReason;
+    return out;
+  } catch {
+    return { applied: false, reason: "spawn_error", terminalId };
+  }
+}
+
 /**
  * Apply `agy.*` self-labels to the current `hc` terminal in one fail-open call.
- * Skips spawned subagents and unmanaged terminals without spawning `hc`.
+ * Skips spawned subagents and unmanaged terminals without spawning `hc`, and
+ * only writes `agy.conv` when the conversation transcript is confirmed root
+ * (`USER_INPUT` on line 0) so subagent `SessionStart` hooks that fire before
+ * transcript creation can never overwrite the root terminal's `agy.conv`.
  * @param {any} payload
  * @param {NodeJS.ProcessEnv} [env]
  * @param {object} [opts]
  */
 export function applyHcSelfLabels(payload, env = process.env, opts = {}) {
-  if (isSubagentPayload(payload) || isSubagentTranscript(payload?.transcriptPath)) {
-    return { applied: false, reason: "subagent" };
-  }
+  if (isSubagentPayload(payload, env)) return { applied: false, reason: "subagent" };
+  const { convId, ownership } = resolveConvLabelOwnership(payload, env, opts);
+  if (ownership === "subagent") return { applied: false, reason: "subagent" };
   const terminalId = validateHcTerminalId(env?.HC_TERMINAL_ID);
-  if (!terminalId) {
-    return { applied: false, reason: "no_terminal_id" };
-  }
-  const pairs = buildSelfLabelPairs(payload, env, opts);
-  if (pairs.length === 0) {
-    return { applied: false, reason: "no_labels" };
-  }
-  try {
-    const res = spawnHcLabel(terminalId, pairs, env, opts);
-    return {
-      applied: res?.status === 0,
-      terminalId,
-      labels: pairs,
-      status: res?.status ?? null,
-    };
-  } catch {
-    return { applied: false, reason: "spawn_error", terminalId };
-  }
+  if (!terminalId) return { applied: false, reason: "no_terminal_id" };
+  const includeConv = ownership === "root";
+  const pairs = buildSelfLabelPairs(payload, env, { ...opts, includeConv });
+  if (pairs.length === 0) return { applied: false, reason: "no_labels" };
+  return applyPreparedHcLabels({
+    terminalId,
+    pairs,
+    env,
+    opts,
+    convSkippedReason: convId && !includeConv ? ownership : "",
+  });
 }

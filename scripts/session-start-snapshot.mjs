@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyHcSelfLabels } from "./hc-self-labels.mjs";
 import {
+  findTranscriptPathForConv,
   installHookWatchdog,
   isPluginInstalled,
   isSubagentPayload,
@@ -23,6 +24,7 @@ import {
   readBoundedStdinAsync,
   readJsonFileSafe,
   readPluginVersion,
+  resolveConversationId,
   stripBom,
 } from "./host-compat.mjs";
 
@@ -345,8 +347,26 @@ function findFirstWorkspaceSnapshot(candidates, env, homeDir) {
   return null;
 }
 
+function readPayloadConvId(payload, env) {
+  const fromPayload = String(payload?.conversationId ?? payload?.conversation_id ?? "").trim();
+  return fromPayload || resolveConversationId(env);
+}
+
+function resolveSessionStartTranscript(payload, env, opts) {
+  const rawPath = String(payload?.transcriptPath ?? payload?.transcript_path ?? "").trim();
+  if (rawPath) return rawPath;
+  const convId = readPayloadConvId(payload, env);
+  return convId ? findTranscriptPathForConv(convId, { env, homeDir: opts.homeDir }) : "";
+}
+
+function isSubagentSessionStart(payload, env, opts) {
+  if (isSubagentPayload(payload, env)) return true;
+  const tpath = resolveSessionStartTranscript(payload, env, opts);
+  return Boolean(tpath) && isSubagentTranscript(tpath);
+}
+
 export function handleSessionStart(payload, env = process.env, opts = {}) {
-  if (isSubagentPayload(payload) || isSubagentTranscript(payload?.transcriptPath)) return {};
+  if (isSubagentSessionStart(payload, env, opts)) return {};
   applyHcSelfLabels(payload, env, opts);
   if (shouldSkipWorkspaceSnapshot(payload, env, opts)) return {};
 
